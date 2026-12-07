@@ -257,10 +257,8 @@ GET /proxy/{filename}?url=...&avatar=1
       noAnim は `static` パラメータの有無。emoji/avatar と併用された場合に
       アニメーション原本パススルーを抑止する
   2.  スキーム検証   → http/https 以外は即 403
-  3.  キャッシュキー → SHA256(url + "|" + variant + "|" + format [+ "|k<版>"])
+  3.  キャッシュキー → SHA256(url + "|" + variant + "|" + format)
       variant は emoji/avatar + noAnim の場合のみ emoji-static/avatar-static
-      emoji/avatar（-static を含む）だけ、変換を変えたときに古い L1/L2 の結果を
-      引かないようキーに版（現在 k2）を付ける（フォークで追加）
   4.  NegativeCache  → HIT: Nmd-Cache="L1=HIT/NEGATIVE4XX|5XX"、404/503 を返す
   6.  CircuitBreaker → DENY: Nmd-Cache="L1=DENY/WAIT"、503 を返す
   7.  Blacklist      → DENY: Nmd-Cache="L1=DENY/BAD_DOMAIN"、403 を返す
@@ -364,10 +362,6 @@ key = SHA256(url + "|" + "raw"          + "|" + "webp")  // 無変換
 ```
 
 同じ URL・variant でもフォーマットが異なれば別エントリとして保存される。
-
-`emoji` / `avatar`（`-static` を含む）は、キーの末尾に版（`|k2`）を付ける（フォークで追加）。
-縮小の基準を四角い枠から高さ基準に変えたとき（0.1.13-nanasphere.6）に、Pod と L2 に残っていた小さい結果を引かないようにするためで、ほかの variant のキーは変えない（温かいキャッシュを残す）。
-変換を変えたら `internal/cachekey/cachekey.go` の `keyVersions` を上げる。エッジ（Cloudflare）はパスの書き換え（`/proxy/e2/`・`/proxy/a2/`）で別のキーにする。
 
 variant 文字列は `raw` / `emoji` / `avatar` / `preview` / `badge` / `static` / `ogp` に加え、`emoji-static` / `avatar-static` の9種類。`emoji` / `avatar` はアニメーション入力を原本のまま返すのに対し `emoji-static` / `avatar-static` は静止画を返すため、別エントリとして分離する必要がある（[アニメーション画像の扱い](#アニメーション画像の扱い)参照）。
 
