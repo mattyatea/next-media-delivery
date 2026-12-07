@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/highemerly/media-delivery/internal/blacklist"
 	"github.com/highemerly/media-delivery/internal/cachekey"
 	"github.com/highemerly/media-delivery/internal/fetcher"
 )
@@ -88,5 +89,25 @@ func TestUnwrapRedirectLoop(t *testing.T) {
 	// The original fetch plus the two allowed unwraps.
 	if len(f.seen) != 3 {
 		t.Errorf("fetched %d times, want 3", len(f.seen))
+	}
+}
+
+// The inner URL of an unwrapped redirect is a normal origin: the blacklist
+// check applies to it, not only to the URL that redirected.
+func TestUnwrapRedirectInnerURLIsChecked(t *testing.T) {
+	const (
+		from = "https://tenant.example/avatar/@user@remote.example"
+		to   = "https://internal.example/latest/meta-data"
+	)
+	f := &redirectFetcher{from: from, to: to, flags: url.Values{"url": {to}, "avatar": {"1"}}}
+	fh := newForkHandler(t, f, "")
+	fh.h.deps.Blacklist = blacklist.New([]string{"internal.example"}, nil, "")
+
+	rec := fh.get(from, "avatar=1")
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Nmd-Cache") != "L1=DENY/BAD_DOMAIN" {
+		t.Errorf("status = %d, Nmd-Cache = %q, want 403 L1=DENY/BAD_DOMAIN", rec.Code, rec.Header().Get("Nmd-Cache"))
+	}
+	if len(f.seen) != 1 || f.seen[0] != from {
+		t.Errorf("fetched %q, want only the original URL", f.seen)
 	}
 }
