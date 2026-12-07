@@ -103,6 +103,36 @@ func TestConvertNoResizeWhenFits(t *testing.T) {
 	}
 }
 
+// static is the thumbnail URL for remote files, so its long edge is capped at
+// 2048 (the old proxy's max_pixels). Smaller images are not enlarged.
+func TestConvertStaticSize(t *testing.T) {
+	c := newTestConverter(0)
+	tests := []struct {
+		srcW, srcH   int
+		wantW, wantH int
+	}{
+		{2400, 1600, 2048, 1365},
+		{4000, 800, 2048, 409},
+		{640, 480, 640, 480},
+		{800, 3000, 546, 2048},
+	}
+	for _, tt := range tests {
+		res, err := c.Convert(context.Background(), Request{
+			Data: solidPNG(t, tt.srcW, tt.srcH), Variant: variant.Static, Format: format.WebP,
+		})
+		if err != nil {
+			t.Fatalf("%dx%d: Convert: %v", tt.srcW, tt.srcH, err)
+		}
+		size, err := bimg.NewImage(res.Data).Size()
+		if err != nil {
+			t.Fatalf("%dx%d: size: %v", tt.srcW, tt.srcH, err)
+		}
+		if size.Width != tt.wantW || size.Height != tt.wantH {
+			t.Errorf("%dx%d: dimensions = %dx%d, want %dx%d", tt.srcW, tt.srcH, size.Width, size.Height, tt.wantW, tt.wantH)
+		}
+	}
+}
+
 // The OGP cap stays width-first: a 2400x1600 image becomes 1200x800.
 func TestConvertOGPSize(t *testing.T) {
 	c := newTestConverter(0)

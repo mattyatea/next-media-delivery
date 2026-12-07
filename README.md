@@ -27,7 +27,7 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | `url=` | プロキシ対象URL（必須） | — | ✅ |
 | `emoji=1` | 絵文字用縮小。高さだけを128pxにそろえ、幅はアスペクト比に従う（Misskey の media-proxy と同じ。アスペクト比を保ったまま高さを基準に縮小する）。アニメーション画像（APNG / GIF / WebP）は原本をそのまま返す（下記参照） | 高さ128px以下 WebP または AVIF（幅は元画像の比率） / アニメーション時は原本 | ✅ |
 | `avatar=1` | アバター用縮小。高さだけを320pxにそろえ、幅はアスペクト比に従う（Misskey の media-proxy と同じ）。アニメーション画像（APNG / GIF / WebP）は原本をそのまま返す（下記参照） | 高さ320px以下 WebP または AVIF（幅は元画像の比率） / アニメーション時は原本 | ✅ |
-| `static=1` | アニメーション先頭フレームのみ。`emoji=1` / `avatar=1` と併用した場合は縮小しつつ静止画化する | WebP静止画 | ✅ |
+| `static=1` | アニメーション先頭フレームのみ。`emoji=1` / `avatar=1` と併用した場合は縮小しつつ静止画化する | WebP静止画（長辺2048px以下・拡大なし） | ✅ |
 | `preview=1` | プレビュー用縮小 | 200×200以下 WebP または AVIF | ✅ |
 | `badge=1` | Webプッシュ通知バッジ | 96×96 PNG | ✅ |
 | `ogp=1` | OGカード用縮小（X/Twitter が AVIF 非対応のため WebP 化） | 幅1200px以下 WebP（縦長は例: 1200×1600）。クロップなし・アスペクト比維持・拡大なし・メタデータ除去 | ❌ 独自拡張 |
@@ -35,6 +35,7 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | `debug=<key>` | 事前共有キー（`DEBUG_KEY` 環境変数）と値が一致した場合のみ有効。オリジンの Content-Type チェックをスキップし画像以外も通す。キャッシュは行わない。`Cache-Control: no-store` を返す | — | ❌ 独自拡張 |
 
 縮小の基準は variant ごとに違う。`preview` は 200×200、`badge` は 96×96 の枠に収める（枠の短い辺に合わせて両方の寸法を決める）。
+`static` は長辺 2048px に収める（`emoji` / `avatar` と併用したときは高さ 128 / 320 が優先）。Misskey は `static.webp` をリモートファイルのサムネイル URL として使い、ノート欄の幅は約 740 CSS px（2 倍画面で約 1480px）なので、2048px あれば表示に使える画素を落とさずに済む。原寸のまま配信すると 4000×800 の写真が約 850KiB になり、タイムラインの読み込みが遅れて blurhash の仮画像が長く残る。
 `emoji` と `avatar` は **高さだけ** を 128px / 320px にそろえ、幅はアスペクト比に任せる。Misskey の media-proxy（`sharp().resize({ height: 128 })`）と media-proxy-rs（`(16383, 128)`）がこの基準で、横長の絵文字・アバターの幅を削らない。
 四角い枠に収める基準にすると、4000×800 の横長画像が 128×25 まで縮み、クライアントが 128px より広く描いたときにぼやける（Misskey は同じ画像を 640×128 で返す）。
 どの variant も元画像が基準より小さければ拡大しない（`emoji` は高さ128px以下、`avatar` は高さ320px以下ならそのまま WebP 化する）。
