@@ -9,7 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
+
+	"github.com/highemerly/media-delivery/internal/ratelimit"
 )
 
 // ErrFileTooLarge is returned when the response body exceeds MaxFileSize.
@@ -28,7 +31,9 @@ type Denylist interface {
 	DeniesIP(ip netip.Addr) bool
 }
 
-const userAgentTemplate = "NextMediaDelivery/%s (+https://github.com/highemerly/media-delivery; misskey compatible media proxy)"
+// DefaultUserAgent is the outbound User-Agent unless FETCH_USER_AGENT is set
+// (fork change). "{version}" is replaced with the build version.
+const DefaultUserAgent = "nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)"
 
 // Result holds a successfully fetched response.
 type Result struct {
@@ -36,6 +41,12 @@ type Result struct {
 	ContentType string
 	Size        int64 // -1 if unknown
 	StatusCode  int
+	// RetryAfter is the parsed Retry-After header of a non-2xx response;
+	// HasRetryAfter is false when it was absent or unparsable (fork addition).
+	RetryAfter    time.Duration
+	HasRetryAfter bool
+	// FinalHost is the host that produced the response, after redirects.
+	FinalHost string
 }
 
 // Fetcher fetches a URL and returns the raw result.
@@ -51,6 +62,7 @@ type Config struct {
 	AllowedPrivateCIDRs []string // empty = block all private
 	CDNName             string   // used for outbound CDN-Loop header (RFC 8586)
 	Version             string   // app version embedded in User-Agent; defaults to "dev"
+	UserAgent           string   // User-Agent template; "{version}" is replaced. Empty = DefaultUserAgent
 	Denylist            Denylist // optional origin blacklist
 }
 
@@ -84,15 +96,20 @@ func New(cfg Config) *HTTPFetcher {
 			return nil
 		},
 	}
-	ver := cfg.Version
-	if ver == "" {
-		ver = "dev"
-	}
-	ua := fmt.Sprintf(userAgentTemplate, ver)
-	if cfg.CDNName != "" {
-		ua = ua[:len(ua)-1] + "; instance=" + cfg.CDNName + ")"
-	}
+	ua := UserAgent(cfg.UserAgent, cfg.Version)
 	return &HTTPFetcher{client: client, maxFileSize: cfg.MaxFileSize, cdnName: cfg.CDNName, userAgent: ua}
+}
+
+// UserAgent builds the outbound User-Agent from a template ("" means
+// DefaultUserAgent) and the build version ("" means "dev").
+func UserAgent(template, version string) string {
+	if template == "" {
+		template = DefaultUserAgent
+	}
+	if version == "" {
+		version = "dev"
+	}
+	return strings.ReplaceAll(template, "{version}", version)
 }
 
 func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error) {
@@ -118,9 +135,17 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 		return nil, fmt.Errorf("fetch: %w", err)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 600 {
+	finalHost := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalHost = resp.Request.URL.Hostname()
+	}
+
+	// Non-2xx: the handler only needs the status (and Retry-After), so the
+	// error body is not read (fork change: upstream read 4xx/5xx bodies too).
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()
-		return &Result{StatusCode: resp.StatusCode}, nil
+		ra, hasRA := ratelimit.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return &Result{StatusCode: resp.StatusCode, RetryAfter: ra, HasRetryAfter: hasRA, FinalHost: finalHost}, nil
 	}
 
 	// Limit body size and detect oversize responses.
@@ -139,6 +164,7 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 		ContentType: resp.Header.Get("Content-Type"),
 		Size:        int64(len(body)),
 		StatusCode:  resp.StatusCode,
+		FinalHost:   finalHost,
 	}, nil
 }
 

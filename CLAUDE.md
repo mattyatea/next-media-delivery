@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+> このリポジトリは highemerly/next-media-delivery のフォーク（nanasphere 向け）。本家との違い・版の付け方・本家の取り込み方は FORK.md。フォークで仕様を変えたら FORK.md の表も直す。
+
 ## 基本ルール
 - 応答は日本語で行うこと
 - 仕様・動作変更を伴うコード修正は README.md の該当箇所も同時に更新する
@@ -8,7 +10,7 @@
 
 ## 公開リポジトリ
 - インフラの非公開の情報（マニフェストのリポジトリ名・パス、クラスタの内部の名前や IP）をコード・docs・コミットメッセージ・PR に書かない。ワークフローで要るものはシークレットに置く（Actions のログも公開される）。
-- コミットの作者のメールは GitHub の noreply（`3039555+highemerly@users.noreply.github.com`）にする（設定は docs/development.md「ブランチと PR」）。
+- コミットの作者のメールは GitHub の noreply にする（このフォークでは `56515516+mattyatea@users.noreply.github.com`。本家は `3039555+highemerly@users.noreply.github.com`）。
 
 ## テスト
 - インテグレーションテストは `scripts/test/NN-<name>.sh` に追加する。`lib.sh` の共通関数（`get_response`・`assert_eq` 等）を使い、Nmd-Cache・Cache-Control・Server-Timing の期待値は README.md の仕様表に従って厳密に指定すること。画像の取得元は `ORIGIN_BASE`（compose 内の nginx が `assets/` を配る）を使い、インターネット上の URL は使わない。

@@ -37,6 +37,10 @@ type CircuitEntry struct {
 type CircuitBreaker interface {
 	// Allow returns true if the domain may be fetched right now.
 	Allow(ctx context.Context, domain string) (bool, error)
+	// OpenRemaining returns how long the domain stays OPEN (0 if it is not
+	// OPEN). Used for the max-age of the 503 so the edge does not keep it
+	// longer than the circuit (fork addition).
+	OpenRemaining(ctx context.Context, domain string) (time.Duration, error)
 	RecordSuccess(ctx context.Context, domain string) error
 	RecordFailure(ctx context.Context, domain string) error
 	// Snapshot returns all current entries (used by stats).
@@ -51,6 +55,9 @@ type NoopCircuitBreaker struct{}
 func NewNoopCircuitBreaker() *NoopCircuitBreaker { return &NoopCircuitBreaker{} }
 
 func (n *NoopCircuitBreaker) Allow(_ context.Context, _ string) (bool, error)        { return true, nil }
+func (n *NoopCircuitBreaker) OpenRemaining(_ context.Context, _ string) (time.Duration, error) {
+	return 0, nil
+}
 func (n *NoopCircuitBreaker) RecordSuccess(_ context.Context, _ string) error         { return nil }
 func (n *NoopCircuitBreaker) RecordFailure(_ context.Context, _ string) error         { return nil }
 func (n *NoopCircuitBreaker) Snapshot(_ context.Context) (map[string]CircuitEntry, error) {
@@ -95,6 +102,19 @@ func (m *MemoryCircuitBreaker) Allow(_ context.Context, domain string) (bool, er
 	default:
 		return true, nil
 	}
+}
+
+func (m *MemoryCircuitBreaker) OpenRemaining(_ context.Context, domain string) (time.Duration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.data[domain]
+	if !ok || e.State != StateOpen {
+		return 0, nil
+	}
+	if d := time.Until(e.OpenUntil); d > 0 {
+		return d, nil
+	}
+	return 0, nil
 }
 
 func (m *MemoryCircuitBreaker) RecordSuccess(_ context.Context, domain string) error {

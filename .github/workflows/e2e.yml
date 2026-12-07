@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      # フォークで追加: push 済みのイメージが非公開でも pull できるように
+      packages: read
     env:
       # docker-compose.yml の media-delivery が使うイメージ
       E2E_IMAGE: ${{ inputs.image || 'next-media-delivery:e2e' }}
@@ -43,6 +45,14 @@ jobs:
           load: true
           tags: next-media-delivery:e2e
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
+
+      - name: Log in to Container Registry
+        if: ${{ inputs.image }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull pushed image
         if: ${{ inputs.image }}

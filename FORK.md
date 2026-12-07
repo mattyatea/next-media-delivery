@@ -1,0 +1,60 @@
+# フォークについて
+
+このリポジトリは [highemerly/next-media-delivery](https://github.com/highemerly/next-media-delivery) のフォーク。
+nanasphere（fd-sns.com などの Misskey のテナント）の共有のメディアプロキシ `proxy.fdhost-usercontent.jp` で使う。
+本家に合わせて README.md・docs/ は本家の書き方のまま残し、フォークで変えたところには「フォークで追加」「フォークで変更」と書いた。
+
+## 本家との違い
+
+| 何を | 本家 | このフォーク | 主なファイル |
+|---|---|---|---|
+| オリジンへの User-Agent | `NextMediaDelivery/<版> (+https://github.com/highemerly/media-delivery; misskey compatible media proxy; instance=<CDN_NAME>)` | `nanasphere-mediaproxy/<版> (+https://nanasphere.7si.app)`。`FETCH_USER_AGENT` で変えられる（`{version}` を版に置き換える） | `internal/fetcher/fetcher.go` |
+| 429 の扱い | ほかの 4xx と同じ（Cache-Control `CACHE_CONTROL_4XXERROR`、Negative Cache `NEGATIVE_CACHE_TTL_40X`＝既定 24 時間、fallback は `CACHE_CONTROL_FAILOVER`＝既定 1 日） | ホストごとの短い時間（`RATELIMIT_RETRY_HOSTS`・`RATELIMIT_RETRY_DEFAULT`、`Retry-After` があればそれと短いほう）を、エラーの応答・Negative Cache・fallback のすべてに使う。`Retry-After` を付けて返す | `internal/ratelimit/`・`internal/handler/proxy.go` |
+| 5xx・ネットワークエラーのときの fallback の Cache-Control | `CACHE_CONTROL_FAILOVER`（既定 1 日） | `CACHE_CONTROL_5XXERROR`（一時的な失敗でダミー画像を長く残さない） | `internal/handler/proxy.go` |
+| Circuit Breaker で遮断したときの応答 | 503、`max-age=1800` 固定。fallback は返さない | 503、max-age と `Retry-After` は OPEN の残り時間。`fallback` があればダミー画像（同じ max-age） | `internal/handler/proxy.go`・`internal/store/circuit.go` |
+| オリジンの 2xx 以外の本文 | 4xx・5xx の本文も読む | 読まずに閉じる（使わないため） | `internal/fetcher/fetcher.go` |
+| リリースのワークフロー | タグで本家のマニフェストのリポジトリへ版上げの PR を出す（`create-k8s-pr`） | そのジョブを外した。e2e は ghcr にログインしてから pull する（イメージが非公開でも動くように） | `.github/workflows/docker-build.yml`・`e2e.yml` |
+| 版の付け方 | `vX.Y.Z`（tag-release で patch / minor / major を選ぶ） | `v<本家の版>-nanasphere.<連番>`（例 `v0.1.13-nanasphere.1`） | `.github/workflows/tag-release.yml` |
+
+テストは `internal/ratelimit/ratelimit_test.go`・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を足した）。
+`scripts/test/06-origin-headers.sh` は User-Agent の期待値を変えた。
+
+## リリース
+
+1. ブランチで直して push する（CI が go vet・go test・e2e を回す）。
+2. main に取り込む（`gh pr create` → `gh pr merge --squash`、または手元で main に fast-forward して push）。
+3. Actions の「Tag a release」を main で実行する（`gh workflow run tag-release.yml --ref main`）。
+   本家の最新の版（main から辿れる `vX.Y.Z`）に `-nanasphere.<連番>` を付けたタグを打ち、イメージを `ghcr.io/mattyatea/next-media-delivery:<版>` に push し、e2e を回して GitHub Release を作る。
+4. イメージのダイジェストを確かめ（`docker buildx imagetools inspect ghcr.io/mattyatea/next-media-delivery:<版>`）、infra リポジトリの `k8s/infra/media-proxy.yaml` の `image:` を `<版>@sha256:<ダイジェスト>` に書き換えてコミットする（Flux が反映する）。
+
+## 本家の更新の取り込み方
+
+```bash
+git remote add upstream https://github.com/highemerly/next-media-delivery.git  # 初回だけ
+git fetch upstream --tags
+git switch main
+git switch -c sync/upstream-<本家の版>
+git merge upstream/main          # rebase ではなく merge（フォークのタグと履歴を保つ）
+```
+
+ぶつかりやすいところ。
+
+- `internal/handler/proxy.go`：フォークの変更は、Negative Cache のヒット・Circuit Breaker の遮断・`originFetch` の 2xx 以外・`handleOriginError` の fallback・末尾の `originErrorCacheControl`・`fallbackCacheControl`・`setRetryAfter` に集まっている。
+  本家がエラーの扱いを変えたら、429 の分岐（`http.StatusTooManyRequests`）が先に来ることと、fallback の Cache-Control が `fallbackCacheControl` を通ることを保つ。
+- `internal/fetcher/fetcher.go`：User-Agent（`DefaultUserAgent`・`UserAgent`）と、2xx 以外で `Result` に `RetryAfter`・`FinalHost` を入れるところ。
+- `README.md`：仕様表の 429・fallback・Circuit Breaker の行、環境変数の表の `RATELIMIT_*`・`FETCH_USER_AGENT`。
+- `.github/workflows/docker-build.yml`・`tag-release.yml`・`e2e.yml`：本家がワークフローを変えたら、`create-k8s-pr` を外したままにし、版の付け方を上のとおりに保つ。
+- `scripts/test/06-origin-headers.sh`：User-Agent の期待値。
+
+取り込んだら、ブランチで CI（unit と e2e）が通ることを確かめてから main に入れ、上の「リリース」で新しい版を出す。
+本家の版が上がっていれば、連番は 1 から始まる（例 `v0.1.14-nanasphere.1`）。
+
+手元で unit テストを回すときは libvips が要る。Mac では Docker で回すと楽。
+
+```bash
+docker run --rm -v "$PWD":/src -w /src golang:1.27.4-bookworm bash -c \
+  'apt-get update -qq && apt-get install -y -qq --no-install-recommends libvips-dev >/dev/null && go vet ./... && go test ./...'
+```
+
+e2e は `cp .env.ci .env && docker compose up -d --wait --build && bash scripts/test/run-all.sh`。
+Docker Desktop の compose のネットワークが 192.168.x.x になる環境では、`.env` の `ORIGIN_ALLOWED_PRIVATE_NETWORKS` にそのサブネットを足す（`.env.ci` は CI の 172.16.0.0/12 のまま）。

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/highemerly/media-delivery/internal/fetcher"
 	"github.com/highemerly/media-delivery/internal/format"
 	"github.com/highemerly/media-delivery/internal/imageinfo"
+	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/response"
 	"github.com/highemerly/media-delivery/internal/store"
 	"github.com/highemerly/media-delivery/internal/variant"
@@ -119,12 +121,15 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 5. Negative cache check (skipped when debug=true).
 	if negEntry, hit, err := h.deps.NegCache.Get(ctx, key); !debug && err == nil && hit {
 		xcache := negativeCacheXCache(negEntry.Status)
+		// For a 429 the remaining time is what is left of the entry, so the
+		// edge and the browser drop it when this Pod would ask again.
+		remaining := time.Until(negEntry.ExpireAt)
 		if wantFallback && h.deps.Fallback != nil {
 			// Serve fallback image without hitting the origin again.
 			img := h.deps.Fallback.Get(v)
 			response.Write(w, response.Params{
 				StatusCode:   http.StatusOK,
-				CacheControl: h.deps.Cfg.Cache.ControlFailover,
+				CacheControl: h.fallbackCacheControl(negEntry.Status, remaining),
 				ContentType:  img.ContentType,
 				Body:         img.Data,
 				XCache:       xcache + ", L1=FALLBACK",
@@ -134,7 +139,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		cc, httpStatus := errorCacheControl(h.deps.Cfg, negEntry.Status)
+		cc, httpStatus := h.originErrorCacheControl(negEntry.Status, remaining)
+		setRetryAfter(w, httpStatus, remaining)
 		response.WriteError(w, httpStatus, cc, xcache, key, vkey)
 		return
 	}
@@ -142,8 +148,28 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 6. Circuit breaker check.
 	domain := parsedURL.Hostname()
 	if allow, err := h.deps.Circuit.Allow(ctx, domain); err == nil && !allow {
+		// Fork change: upstream always sent max-age=1800. The edge must not
+		// keep the 503 (or the fallback image) after the circuit half-opens,
+		// so max-age is the time left on the circuit.
+		remaining, _ := h.deps.Circuit.OpenRemaining(ctx, domain)
+		cc := ratelimit.MaxAge(remaining)
+		if wantFallback && h.deps.Fallback != nil {
+			img := h.deps.Fallback.Get(v)
+			response.Write(w, response.Params{
+				StatusCode:   http.StatusOK,
+				CacheControl: cc,
+				ContentType:  img.ContentType,
+				Body:         img.Data,
+				XCache:       "L1=DENY/WAIT, L1=FALLBACK",
+				CacheKey:     key,
+				LastModified: time.Now(),
+				Variant:      vkey,
+			})
+			return
+		}
+		setRetryAfter(w, http.StatusServiceUnavailable, remaining)
 		response.WriteError(w, http.StatusServiceUnavailable,
-			"max-age=1800",
+			cc,
 			"L1=DENY/WAIT",
 			key, vkey)
 		return
@@ -341,6 +367,15 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
 		return &sfResult{fetchDur: fetchDur, originErr: &networkError{err: err, timeout: isTimeoutError(err)}}, nil
 	}
+	if result.StatusCode == http.StatusTooManyRequests {
+		// Fork addition: a 429 is remembered only for the per-host duration
+		// (Retry-After, capped by RATELIMIT_RETRY_HOSTS / _DEFAULT), not for
+		// NEGATIVE_CACHE_TTL_40X, and it does not count toward the circuit
+		// breaker. See internal/ratelimit.
+		ttl := h.deps.Cfg.RateLimit.Policy().TTL(result.RetryAfter, result.HasRetryAfter, result.FinalHost, domain)
+		h.addNegativeCacheTTL(ctx, key, result.StatusCode, ttl)
+		return &sfResult{fetchDur: fetchDur, originErr: &originError{statusCode: result.StatusCode, retry: ttl}}, nil
+	}
 	if result.StatusCode < 200 || result.StatusCode >= 300 {
 		h.addNegativeCache(ctx, key, result.StatusCode)
 		// Circuit Breaker counts only 5xx (server-side failures).
@@ -465,7 +500,9 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 			img := h.deps.Fallback.Get(v)
 			response.Write(w, response.Params{
 				StatusCode:   http.StatusOK,
-				CacheControl: h.deps.Cfg.Cache.ControlFailover,
+				// Fork change: a network error is transient, so the fallback
+				// image lives as long as a 5xx (upstream: CACHE_CONTROL_FAILOVER).
+				CacheControl: h.deps.Cfg.Cache.Control5XX,
 				ContentType:  img.ContentType,
 				Body:         img.Data,
 				XCache:       xcacheNet + ", L1=FALLBACK",
@@ -540,12 +577,12 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 
 	var oe *originError
 	if isOriginError(err, &oe) {
-		cc, httpStatus := errorCacheControl(h.deps.Cfg, oe.statusCode)
+		cc, httpStatus := h.originErrorCacheControl(oe.statusCode, oe.retry)
 		if wantFallback && h.deps.Fallback != nil {
 			img := h.deps.Fallback.Get(v)
 			response.Write(w, response.Params{
 				StatusCode:   http.StatusOK,
-				CacheControl: h.deps.Cfg.Cache.ControlFailover,
+				CacheControl: h.fallbackCacheControl(oe.statusCode, oe.retry),
 				ContentType:  img.ContentType,
 				Body:         img.Data,
 				XCache:       xcache + ", L1=FALLBACK",
@@ -556,6 +593,7 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 			})
 			return
 		}
+		setRetryAfter(w, httpStatus, oe.retry)
 		response.Write(w, response.Params{
 			StatusCode:   httpStatus,
 			CacheControl: cc,
@@ -585,6 +623,10 @@ func (h *ProxyHandler) addNegativeCache(ctx context.Context, key string, status 
 	if status >= 400 && status < 500 {
 		ttl = h.deps.Cfg.Security.NegativeCache.TTL40X
 	}
+	h.addNegativeCacheTTL(ctx, key, status, ttl)
+}
+
+func (h *ProxyHandler) addNegativeCacheTTL(ctx context.Context, key string, status int, ttl time.Duration) {
 	entry := store.NegativeEntry{
 		Status:   status,
 		ExpireAt: time.Now().Add(ttl),
@@ -648,6 +690,8 @@ func (h *ProxyHandler) asyncTrackerSet(key string) {
 // originError wraps a non-2xx HTTP status from the origin.
 type originError struct {
 	statusCode int
+	// retry is how long a 429 is remembered (see internal/ratelimit); 0 otherwise.
+	retry time.Duration
 }
 
 // deniedError is returned when the fetcher refused a blacklisted redirect
@@ -737,6 +781,42 @@ func errorCacheControl(cfg *config.Config, originStatus int) (cacheControl strin
 	default: // other 4xx
 		return cfg.Cache.Control4XX, originStatus
 	}
+}
+
+// originErrorCacheControl is errorCacheControl plus the fork's 429 handling:
+// a 429 is passed through with max-age set to retry (the time this Pod will
+// keep answering it from the negative cache).
+func (h *ProxyHandler) originErrorCacheControl(originStatus int, retry time.Duration) (string, int) {
+	if originStatus == http.StatusTooManyRequests {
+		return ratelimit.MaxAge(retry), http.StatusTooManyRequests
+	}
+	return errorCacheControl(h.deps.Cfg, originStatus)
+}
+
+// fallbackCacheControl is the Cache-Control of a fallback image served for an
+// origin error (fork change: upstream used CACHE_CONTROL_FAILOVER for every
+// error). A transient error must not pin the dummy image at the edge:
+//   - 429: the remembered duration (retry)
+//   - 5xx: CACHE_CONTROL_5XXERROR
+//   - other 4xx: CACHE_CONTROL_FAILOVER
+func (h *ProxyHandler) fallbackCacheControl(originStatus int, retry time.Duration) string {
+	switch {
+	case originStatus == http.StatusTooManyRequests:
+		return ratelimit.MaxAge(retry)
+	case originStatus >= 500:
+		return h.deps.Cfg.Cache.Control5XX
+	default:
+		return h.deps.Cfg.Cache.ControlFailover
+	}
+}
+
+// setRetryAfter adds Retry-After (whole seconds, at least 1) to 429 and 503
+// responses so that clients that honour it wait as long as this proxy does.
+func setRetryAfter(w http.ResponseWriter, status int, d time.Duration) {
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(ratelimit.Seconds(d)))
 }
 
 func negativeCacheXCache(status int) string {

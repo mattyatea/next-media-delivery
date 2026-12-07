@@ -17,7 +17,8 @@ ORIGIN_URL="${HTTPBIN_BASE}/headers"
 # CDN_NAME は起動時の環境変数に合わせる（未設定時は localhost）
 CDN_NAME="${CDN_NAME:-localhost}"
 # バージョンはビルド時に埋め込まれるため正規表現で検証する
-EXPECTED_UA_PATTERN="^NextMediaDelivery/[^ ]+ \(\+https://github\.com/highemerly/media-delivery; misskey compatible media proxy; instance=${CDN_NAME}\)$"
+# フォークでの変更: nanasphere-mediaproxy/<version> (+https://nanasphere.7si.app)（FETCH_USER_AGENT が空のとき）
+EXPECTED_UA_PATTERN="^nanasphere-mediaproxy/[^ ]+ \(\+https://nanasphere\.7si\.app\)$"
 EXPECTED_ACCEPT="image/*, video/*, audio/*, */*;q=0.8"
 EXPECTED_CDN_LOOP="${CDN_NAME}; v=1.0"
 

@@ -1,7 +1,7 @@
 name: Release
 
 # リリース。v* タグで、検査（checks・e2e）を全部回し、本番イメージを ghcr へ push し、
-# 全部通ったら GitHub Release を作って k8s のマニフェストのリポジトリへイメージの版を上げる PR を出す
+# 全部通ったら GitHub Release を作る（フォークでは、マニフェストへの PR は出さない。FORK.md）
 # （流れは docs/development.md「リリース」）。
 on:
   push:
@@ -32,6 +32,9 @@ jobs:
   # ブランチの CI は差分で e2e を省くことがあるので、リリースではここで必ず通してから先へ進む。
   e2e:
     needs: build
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/e2e.yml
     with:
       image: ${{ needs.build.outputs.image }}
@@ -155,71 +158,5 @@ jobs:
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
 
-  create-k8s-pr:
-    # ビルド・checks・e2e が全て成功したときだけ k8s マニフェストへ PR する（release が同じ条件で
-    # 待っているので、それを待てば足りる）。マニフェストのリポジトリは Flux 同期なので、この PR のマージが
-    # そのまま本番へのデプロイになる。
-    needs: [build, release]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    env:
-      # マニフェストのリポジトリは非公開。このリポジトリの Actions のログは誰でも読めるので、リポジトリ名と
-      # マニフェストのパス（image 行を持つ prd のもの、スペース区切り）もシークレットに置き、ログでは伏せる
-      K8S_REPO: ${{ secrets.K8SG1_REPO }}
-      K8S_MANIFEST_PATHS: ${{ secrets.K8SG1_MANIFEST_PATHS }}
-
-    steps:
-      # 他のリポジトリへ push するので GITHUB_TOKEN は使えない。PAT で作った PR なので向こうの CI も走る
-      - name: Checkout k8s repo
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ env.K8S_REPO }}
-          token: ${{ secrets.K8SG1_PAT }}
-          path: k8s-repo
-
-      # マニフェストの書式が変わって sed が何も書き換えないと、差分が無いので create-pull-request は
-      # PR を作らずに黙って成功する（＝デプロイされないのに緑）。書き換わったことを確かめて落とす
-      - name: Update image tag
-        env:
-          IMAGE: ${{ needs.build.outputs.image }}
-        working-directory: k8s-repo
-        run: |
-          repo="${IMAGE%:*}"
-          for p in $K8S_MANIFEST_PATHS; do
-            sed -i "s|image: ${repo}:.*|image: ${IMAGE}|" "$p"
-            grep -q "image: ${IMAGE}$" "$p" || { echo "::error file=$p::image line not updated"; exit 1; }
-          done
-
-      # 本文は英語・全アプリ共通の書式（イメージ・ビルドのリンク・release ジョブが生成したノート）。
-      # ノートの PR は完全な URL で書かれるので、マニフェストのリポジトリの #N へのリンクに化けない。
-      # DB を持たないので、マイグレーションの節と requires-migration ラベルは無い。
-      - name: Write PR body
-        env:
-          IMAGE: ${{ needs.build.outputs.image }}
-          NOTES: ${{ needs.release.outputs.notes }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          {
-            echo "- Image: \`$IMAGE\`"
-            echo "- Build: $RUN_URL"
-            echo
-            printf '%s\n' "$NOTES"
-          } > "$RUNNER_TEMP/pr-body.md"
-
-      - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v8
-        with:
-          path: k8s-repo
-          token: ${{ secrets.K8SG1_PAT }}
-          branch: update-next-media-delivery-${{ needs.build.outputs.version }}
-          delete-branch: true
-          # マニフェストのリポジトリには PR が大量に来るので、自分に assign して「Assigned to you」で見落とさないようにする
-          assignees: ${{ github.repository_owner }}
-          commit-message: Update next-media-delivery to ${{ needs.build.outputs.version }}
-          title: Update next-media-delivery to ${{ needs.build.outputs.version }}
-          body-path: ${{ runner.temp }}/pr-body.md
-          # app-update: マニフェストのリポジトリに大量に来る PR のうちアプリの版上げを見分ける（全アプリ共通）。
-          # アプリ名はタイトルにあるのでアプリ別のラベルは付けない
-          labels: app-update
+  # フォークでの変更: 本家の create-k8s-pr（本家のマニフェストのリポジトリへ版上げの PR を出すジョブ）は外した。
+  # このフォークのイメージは infra リポジトリの k8s/infra/media-proxy.yaml でダイジェストを固定して使う（FORK.md）。

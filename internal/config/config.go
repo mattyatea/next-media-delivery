@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/highemerly/media-delivery/internal/ratelimit"
 )
 
 type Config struct {
@@ -19,6 +21,7 @@ type Config struct {
 	Convert  ConvertConfig
 	Fallback FallbackConfig
 	Security SecurityConfig
+	RateLimit RateLimitConfig
 	Log      LogConfig
 }
 
@@ -67,6 +70,22 @@ type FetchConfig struct {
 	Timeout      time.Duration
 	MaxRedirects int
 	MaxFileSize  int64
+	// UserAgent overrides the outbound User-Agent (FETCH_USER_AGENT, fork
+	// addition). "{version}" is replaced with the build version. Empty means
+	// the built-in default.
+	UserAgent string
+}
+
+// RateLimitConfig controls how long an origin's 429 is remembered (fork
+// addition, see internal/ratelimit).
+type RateLimitConfig struct {
+	Default time.Duration
+	Rules   []ratelimit.Rule
+}
+
+// Policy returns the ratelimit.Policy for this configuration.
+func (r RateLimitConfig) Policy() ratelimit.Policy {
+	return ratelimit.Policy{Default: r.Default, Rules: r.Rules}
 }
 
 type ConvertConfig struct {
@@ -149,6 +168,14 @@ func Load() (*Config, error) {
 	cfg.Fetch.Timeout = getEnvDuration("FETCH_TIMEOUT", 30*time.Second)
 	cfg.Fetch.MaxRedirects = getEnvInt("FETCH_MAX_REDIRECTS", 3)
 	cfg.Fetch.MaxFileSize = getEnvBytes("MAX_FILE_SIZE", 250*1024*1024) // 250MiB
+	cfg.Fetch.UserAgent = os.Getenv("FETCH_USER_AGENT")
+
+	cfg.RateLimit.Default = getEnvDuration("RATELIMIT_RETRY_DEFAULT", 60*time.Second)
+	rules, err := ratelimit.ParseRules(os.Getenv("RATELIMIT_RETRY_HOSTS"))
+	if err != nil {
+		return nil, fmt.Errorf("RATELIMIT_RETRY_HOSTS: %w", err)
+	}
+	cfg.RateLimit.Rules = rules
 
 	cfg.Convert.Concurrency = getEnvInt("CONVERT_CONCURRENCY", runtime.NumCPU())
 	cfg.Convert.WebPQuality = getEnvInt("CONVERT_WEBP_QUALITY", 80)
@@ -207,6 +234,9 @@ func (c *Config) validate() error {
 		if c.S3.Bucket == "" {
 			return fmt.Errorf("S3_BUCKET is required when S3_ENABLED=true")
 		}
+	}
+	if c.RateLimit.Default < ratelimit.MinRetry {
+		return fmt.Errorf("RATELIMIT_RETRY_DEFAULT (%s) must be at least %s", c.RateLimit.Default, ratelimit.MinRetry)
 	}
 	if c.Store.Backend == "redis" && c.Store.RedisAddr == "" {
 		return fmt.Errorf("REDIS_ADDR is required when STORE_BACKEND=redis")

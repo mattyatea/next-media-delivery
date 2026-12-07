@@ -1,5 +1,7 @@
 # Media Delivery
 
+> このリポジトリは [highemerly/next-media-delivery](https://github.com/highemerly/next-media-delivery) のフォーク（nanasphere 向け）。本家との違いと、本家の更新の取り込み方は [FORK.md](FORK.md)。
+
 ## 概要
 
 Go言語ベースで開発された Misskey 互換メディアプロキシ
@@ -65,20 +67,25 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | N | N | Y | 200 | オリジンで解決 | `L1=MISS, L2=MISS, ORI=200` | 200 | `max-age=31536000, immutable` |
 | N | N | Y | 200 | オリジン取得成功だが画像以外の応答（Content-Type・実バイトの両方がメディアでない） | `L1=MISS, L2=MISS, ORI=200, L1=DENY/BAD_CONTENT` | 422 | `max-age=86400` |
 | N | N | Y | 410 |（fallbackなし）410 Gone | `L1=MISS, L2=MISS, ORI=ERR` | 410 | `max-age=31536000, immutable` |
-| N | N | Y | 4xx (410以外) |（fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | オリジンの値を引き継ぐ | `max-age=1800` |
+| N | N | Y | 4xx (410・429以外) |（fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | オリジンの値を引き継ぐ | `max-age=1800` |
+| N | N | Y | 429 |（fallbackなし）オリジンのレート制限（フォークで追加。[429 の扱い](#429-の扱いフォークで追加)） | `L1=MISS, L2=MISS, ORI=ERR` | 429（`Retry-After` 付き） | `max-age=<429 の保持時間>` |
 | N | N | Y | - | オリジン応答が MAX_FILE_SIZE 超過 | `L1=MISS, L2=MISS, ORI=200` | 413 | `max-age=86400` |
 | N | N | Y | timeout | （fallbackなし）タイムアウト・ネットワークエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | 5xx | （fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | 502 | `max-age=120, must-revalidate` |
-| N | N | Y | timeout | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT, L1=FALLBACK`| 200 | `max-age=86400` |
-| N | N | Y | 4xx or 5xx | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR, L1=FALLBACK` | 200 | `max-age=86400` |
+| N | N | Y | timeout | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT, L1=FALLBACK`| 200 | `max-age=120, must-revalidate`（フォークで変更。`CACHE_CONTROL_5XXERROR`） |
+| N | N | Y | 4xx (429以外) | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR, L1=FALLBACK` | 200 | `max-age=86400`（`CACHE_CONTROL_FAILOVER`） |
+| N | N | Y | 429 | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR, L1=FALLBACK` | 200 | `max-age=<429 の保持時間>`（フォークで追加） |
+| N | N | Y | 5xx | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR, L1=FALLBACK` | 200 | `max-age=120, must-revalidate`（フォークで変更。`CACHE_CONTROL_5XXERROR`） |
 | N | N | Y | 200 | （fallbackなし）変換失敗（デコード不可等） | `L1=MISS, L2=MISS, ORI=200, ORI=ERR` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | 200 | （fallbackあり）変換失敗時は元画像をそのまま返す | `L1=MISS, L2=MISS, ORI=200, L1=FALLBACK` | 200 | `max-age=86400` |
 | Y (Negative/410) | - | N | - | L1 Negativeヒット（410） | `L1=HIT/NEGATIVE4XX` | 410 | `max-age=31536000, immutable` |
-| Y (Negative/4xx) | - | N | - | L1 Negativeヒット（4xx、410以外） | `L1=HIT/NEGATIVE4XX` | オリジンの値を引き継ぐ | `max-age=1800` |
+| Y (Negative/4xx) | - | N | - | L1 Negativeヒット（4xx、410・429以外） | `L1=HIT/NEGATIVE4XX` | オリジンの値を引き継ぐ | `max-age=1800` |
+| Y (Negative/429) | - | N | - | L1 Negativeヒット（429、フォークで追加） | `L1=HIT/NEGATIVE4XX` | 429（`Retry-After` 付き） | `max-age=<エントリの残り時間>` |
 | Y (Negative/5xx) | - | N | - | L1 Negativeヒット（5xx） | `L1=HIT/NEGATIVE5XX` | 502 | `max-age=120, must-revalidate` |
 | - | - | N | - | リクエストをブロック（IPブロック・スキームNG・CDN-Loop等） | `L1=DENY/BAD_REQ` | 403 (CDN-Loopのみ508) | `max-age=86400` |
 | - | - | N | - | ブラックリストによるリクエストブロック | `L1=DENY/BAD_DOMAIN` | 403 | `max-age=86400` |
-| - | - | N | - | Circuit Breaker によるドメインを遮断 | `L1=DENY/WAIT` | 503 | `max-age=1800` |
+| - | - | N | - | Circuit Breaker によるドメインを遮断 | `L1=DENY/WAIT` | 503（`Retry-After` 付き） | `max-age=<OPEN の残り時間>`（フォークで変更。本家は `max-age=1800` 固定） |
+| - | - | N | - | （fallbackあり）Circuit Breaker によるドメインを遮断（フォークで追加） | `L1=DENY/WAIT, L1=FALLBACK` | 200 | `max-age=<OPEN の残り時間>` |
 
 `Nmd-Cache` は 経路を `L1=結果, L2=結果, ORI` の形式で表すデバック用。L2無効時（`S3_ENABLED=false`）は L2 を省略。
 
@@ -89,6 +96,36 @@ L1=MISS, ORI, L1=FALLBACK
 ```
 
 `Cache-Control` は、オリジンからの応答に依らず、一律で長いTTL＋immutableで設定する。ただしCDNをフロントに置いた場合も考慮するため、エラー系応答は短いTTL＋immutableなしで返す。表のmax-ageの値はデフォルト値で、実際には環境変数で設定変更可能とする。
+
+### 429 の扱い（フォークで追加）
+
+オリジンが 429 Too Many Requests を返したときは、ほかの 4xx と分けて、ホストごとの短い時間だけ覚える。
+覚える時間（以下「429 の保持時間」）は、次のすべてに同じ値を使う。
+
+- エラーの応答（429）の `Cache-Control: max-age` と `Retry-After`。CDN のエッジとブラウザーにも同じ時間しか残らない
+- Negative Cache の保持時間（`NEGATIVE_CACHE_TTL_40X` は使わない）。2 回目以降は残り時間を max-age にする
+- `fallback` のダミー画像の `Cache-Control: max-age`
+
+429 は Circuit Breaker の失敗に数えない（429 でドメインごと遮断することはない）。
+
+429 の保持時間の決め方。
+
+1. ホストの設定値を決める。`RATELIMIT_RETRY_HOSTS` に当てはまるルールがあればその値、無ければ `RATELIMIT_RETRY_DEFAULT`（既定 `60s`）。
+   ホストは、リダイレクトの後で 429 を返したホストを先に見て、ルールが無ければ要求された URL のホストを見る。
+2. オリジンが `Retry-After`（秒数か HTTP の日時）を返していれば、それと設定値の短いほう。無ければ設定値。設定値は上限と既定を兼ねる。
+3. 1 秒より短ければ 1 秒にする。
+
+`RATELIMIT_RETRY_HOSTS` は `ホスト=時間` をカンマで区切って並べる。時間は Go の書き方（`60s`・`2m`）か秒数（`60`）。
+
+- `example.com` は example.com とそのサブドメインに当たる（ブラックリストと同じ）
+- `*.example.com` はサブドメインだけに当たる
+- 1 つのホストに複数のルールが当たるときは、長い（細かい）ほうを使う
+- 大文字小文字と末尾のドットは無視する。書き方が誤っていれば起動しない
+
+```
+RATELIMIT_RETRY_DEFAULT=120s
+RATELIMIT_RETRY_HOSTS=misskey.io=60s,misskeyusercontent.com=60s
+```
 
 ### fallback 画像
 
@@ -596,6 +633,9 @@ Negative Cache (142 entries):
 | `CIRCUIT_BREAKER_ENABLED` | `true` | Circuit Breaker の有効/無効 |
 | `CIRCUIT_BREAKER_THRESHOLD` | `5` | 連続失敗回数で OPEN にする閾値 |
 | `CIRCUIT_BREAKER_TIMEOUT` | `5m` | OPEN 継続時間 |
+| `RATELIMIT_RETRY_DEFAULT` | `60s` | 429 の保持時間の既定・上限（ルールの無いホスト）。フォークで追加。[429 の扱い](#429-の扱いフォークで追加) |
+| `RATELIMIT_RETRY_HOSTS` | — | ホストごとの 429 の保持時間（`misskey.io=60s,*.example.com=2m`）。フォークで追加 |
+| `FETCH_USER_AGENT` | `nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)` | オリジンへの User-Agent。`{version}` はビルドの版に置き換える。フォークで追加 |
 | `DEBUG_KEY` | — | `?debug=<key>` デバッグモードの事前共有キー。未設定時は `?debug` パラメータは常に無効 |
 | `NMD_INSTANCE_ID` | — | `Nmd-Info` ヘッダの `instance` フィールドに付与するインスタンス識別子（未設定時は `unknown`） |
 
@@ -740,7 +780,7 @@ ORIGIN_BLACKLIST_FILE=/etc/media-proxy/blacklist.txt
 
 | ヘッダ | 値 |
 |---|---|
-| `User-Agent` | `MisskeyMediaProxy/x.x` |
+| `User-Agent` | `nanasphere-mediaproxy/<version> (+https://nanasphere.7si.app)`（フォークで変更。`FETCH_USER_AGENT` で変えられる） |
 | `Accept` | `image/*, video/*, audio/*, */*;q=0.8` |
 | `CDN-Loop` | 既存設計通り（後述） |
 

@@ -83,6 +83,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 		AllowedPrivateCIDRs: cfg.Security.AllowedPrivateCIDRs,
 		CDNName:             cfg.Server.CDNName,
 		Version:             version,
+		UserAgent:           cfg.Fetch.UserAgent,
 		Denylist:            bl,
 	})
 
