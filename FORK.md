@@ -12,13 +12,14 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 | 429 の扱い | ほかの 4xx と同じ（Cache-Control `CACHE_CONTROL_4XXERROR`、Negative Cache `NEGATIVE_CACHE_TTL_40X`＝既定 24 時間、fallback は `CACHE_CONTROL_FAILOVER`＝既定 1 日） | ホストごとの短い時間（`RATELIMIT_RETRY_HOSTS`・`RATELIMIT_RETRY_DEFAULT`、`Retry-After` があればそれと短いほう）を、エラーの応答・Negative Cache・fallback のすべてに使う。`Retry-After` を付けて返す | `internal/ratelimit/`・`internal/handler/proxy.go` |
 | 429 を返したホストへの送信 | 止めない（ほかの URL はそのまま取りに行く） | 最初の 429 から同じ時間、そのホストには送らず、キャッシュに無い URL にはすぐに 429 かダミー画像を返す（max-age は窓の残り時間）。`RATELIMIT_HOST_BACKOFF=false` で止められる | `internal/ratelimit/backoff.go`・`internal/handler/proxy.go` |
 | 自分たちのプロキシを指す `?url=` | そのまま取りに行く（テナントの `/proxy/` は共有プロキシへリダイレクトするので、自分自身を取ることになり拒否される） | `CDN_NAME` のホストと `UNWRAP_PROXY_HOSTS` のホストの `/proxy/` を指していれば、中の URL を取り出し、各段の variant のフラグを合わせて元画像を直接取る（`UNWRAP_MAX_DEPTH` 段まで） | `internal/unwrap/`・`internal/handler/proxy.go`（0.） |
+| 変換できない ICO・BMP | 変換の失敗（fallback なしは 502） | 1 MiB 以下なら元画像をそのまま 200 で返してキャッシュする（`badge=1` を除く）。URL プレビューの favicon.ico のため | `internal/handler/proxy.go`（`passthroughTypes`） |
 | 5xx・ネットワークエラーのときの fallback の Cache-Control | `CACHE_CONTROL_FAILOVER`（既定 1 日） | `CACHE_CONTROL_5XXERROR`（一時的な失敗でダミー画像を長く残さない） | `internal/handler/proxy.go` |
 | Circuit Breaker で遮断したときの応答 | 503、`max-age=1800` 固定。fallback は返さない | 503、max-age と `Retry-After` は OPEN の残り時間。`fallback` があればダミー画像（同じ max-age） | `internal/handler/proxy.go`・`internal/store/circuit.go` |
 | オリジンの 2xx 以外の本文 | 4xx・5xx の本文も読む | 読まずに閉じる（使わないため） | `internal/fetcher/fetcher.go` |
 | リリースのワークフロー | タグで本家のマニフェストのリポジトリへ版上げの PR を出す（`create-k8s-pr`） | そのジョブを外した。e2e は ghcr にログインしてから pull する（イメージが非公開でも動くように） | `.github/workflows/docker-build.yml`・`e2e.yml` |
 | 版の付け方 | `vX.Y.Z`（tag-release で patch / minor / major を選ぶ） | `v<本家の版>-nanasphere.<連番>`（例 `v0.1.13-nanasphere.1`） | `.github/workflows/tag-release.yml` |
 
-テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
+テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/passthrough_test.go`・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
 `scripts/test/06-origin-headers.sh` は User-Agent の期待値を変えた。
 
 ## リリース

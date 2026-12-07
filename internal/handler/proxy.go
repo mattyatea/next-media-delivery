@@ -480,8 +480,25 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 	var originFormat string
 	if v.NeedsConversion() {
 		conv, err := h.deps.Converter.Convert(ctx, converter.Request{Data: body, Variant: v, Format: f, NoAnimation: noAnim})
+		if err != nil && errors.Is(err, converter.ErrUnsupportedInput) && v != variant.Badge {
+			// Fork addition: small ICO / BMP (site favicons in URL previews,
+			// which Misskey requests with ?preview=1 and no ?fallback) are not
+			// decoded by the allowed libvips loaders, but every browser shows
+			// them as they are. Serve the original instead of a 502.
+			if ct := imageinfo.DetectContentType(body); passthroughTypes[ct] && len(body) <= passthroughMaxSize {
+				slog.Debug("unsupported input passed through", "url", rawURL, "content_type", ct, "size", len(body))
+				return &sfResult{
+					data:        body,
+					contentType: ct,
+					fetchDur:    fetchDur,
+					convertDur:  time.Since(t1),
+					skipCache:   debug,
+					originSize:  result.Size,
+				}, nil
+			}
+		}
 		if err != nil {
-			slog.Error("conversion failed", "variant", v, "err", err)
+			slog.Error("conversion failed", "url", rawURL, "variant", v, "err", err)
 			// Preserve the original bytes so that ?fallback can serve them
 			// as-is (200) instead of erroring. skipCache is set because the
 			// unconverted body must never populate the L1/L2 entry for this
@@ -742,6 +759,17 @@ func (h *ProxyHandler) asyncTrackerSet(key string) {
 		}
 	}()
 }
+
+// passthroughTypes are formats the converter does not accept but browsers
+// display as they are; small ones are served unconverted (fork addition).
+var passthroughTypes = map[string]bool{
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+	"image/bmp":                true,
+}
+
+// passthroughMaxSize bounds the unconverted passthrough above.
+const passthroughMaxSize = 1 << 20 // 1 MiB
 
 // originError wraps a non-2xx HTTP status from the origin.
 type originError struct {

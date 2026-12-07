@@ -855,6 +855,9 @@ Go + bimg（libvips wrapper）を使用。
 
 どちらかに当たると変換失敗として扱う（fallback なし → 502、fallback あり → 元画像をそのまま 200。仕様表の「変換失敗」の行と同じ）。
 
+フォークで追加：形式が ICO・BMP（`image/x-icon`・`image/vnd.microsoft.icon`・`image/bmp`）で 1 MiB 以下なら、変換せずに元画像をそのまま 200 で返し、キャッシュもする（`badge=1` を除く）。
+URL プレビューのサイトのアイコン（favicon.ico）は、Misskey が `preview=1` を付け、`fallback` を付けずに求めるので、本家では 502 になる。ブラウザーは ICO・BMP をそのまま表示できる。
+
 SVG は libvips では「信頼できないローダ」に分類される（`VIPS_BLOCK_UNTRUSTED` で止まる）が、カスタム絵文字に使われるため許可している。librsvg の脆弱性への対応は Debian のパッケージ更新（ベースイメージの digest 更新）に頼る。
 
 ### 変換の同時実行数制限（セマフォ）
