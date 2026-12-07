@@ -13,6 +13,7 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 | 429 を返したホストへの送信 | 止めない（ほかの URL はそのまま取りに行く） | 最初の 429 から同じ時間、そのホストには送らず、キャッシュに無い URL にはすぐに 429 かダミー画像を返す（max-age は窓の残り時間）。`RATELIMIT_HOST_BACKOFF=false` で止められる | `internal/ratelimit/backoff.go`・`internal/handler/proxy.go` |
 | 自分たちのプロキシを指す `?url=` | そのまま取りに行く（テナントの `/proxy/` は共有プロキシへリダイレクトするので、自分自身を取ることになり拒否される） | `CDN_NAME` のホストと `UNWRAP_PROXY_HOSTS` のホストの `/proxy/` を指していれば、中の URL を取り出し、各段の variant のフラグを合わせて元画像を直接取る（`UNWRAP_MAX_DEPTH` 段まで） | `internal/unwrap/`・`internal/handler/proxy.go`（0.） |
 | 変換できない ICO・BMP | 変換の失敗（fallback なしは 502） | 1 MiB 以下なら元画像をそのまま 200 で返してキャッシュする（`badge=1` を除く）。URL プレビューの favicon.ico のため | `internal/handler/proxy.go`（`passthroughTypes`） |
+| `emoji=1` / `avatar=1` の縮小の基準 | 四角い枠（128×128 / 320×320）に収めるので、横長の画像は幅も縮む（4000×800 → 128×25） | 高さだけを 128px / 320px にそろえ、幅はアスペクト比に従う（Misskey の media-proxy・media-proxy-rs と同じ。4000×800 → 640×128）。拡大はしない | `internal/converter/converter.go` |
 | L2 | S3 の口と NoopStore だけ（S3 は未実装） | 共有ファイルシステム（NFS）の L2（`L2_BACKEND=fs`）。一時ファイル → rename、読んだら更新時刻を新しくし、TTL と合計の上限で掃除（ロックファイルで 1 Pod だけ）。読み書きに時間の上限と同時数の上限を付け、NFS が止まってもリクエストを止めない | `internal/cache/l2/fs.go`・`internal/config/config.go`・`cmd/media-delivery/serve.go` |
 | 5xx・ネットワークエラーのときの fallback の Cache-Control | `CACHE_CONTROL_FAILOVER`（既定 1 日） | `CACHE_CONTROL_5XXERROR`（一時的な失敗でダミー画像を長く残さない） | `internal/handler/proxy.go` |
 | Circuit Breaker で遮断したときの応答 | 503、`max-age=1800` 固定。fallback は返さない | 503、max-age と `Retry-After` は OPEN の残り時間。`fallback` があればダミー画像（同じ max-age） | `internal/handler/proxy.go`・`internal/store/circuit.go` |
@@ -20,7 +21,7 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 | リリースのワークフロー | タグで本家のマニフェストのリポジトリへ版上げの PR を出す（`create-k8s-pr`） | そのジョブを外した。e2e は ghcr にログインしてから pull する（イメージが非公開でも動くように） | `.github/workflows/docker-build.yml`・`e2e.yml` |
 | 版の付け方 | `vX.Y.Z`（tag-release で patch / minor / major を選ぶ） | `v<本家の版>-nanasphere.<連番>`（例 `v0.1.13-nanasphere.1`） | `.github/workflows/tag-release.yml` |
 
-テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/passthrough_test.go`・`internal/handler/l2fs_test.go`・`internal/cache/l2/fs_test.go`（止まった NFS を模したテストを含む）・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
+テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/passthrough_test.go`・`internal/handler/l2fs_test.go`・`internal/cache/l2/fs_test.go`（止まった NFS を模したテストを含む）・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）・`internal/converter/size_test.go`（`emoji` / `avatar` の高さ基準の縮小と、拡大しないこと）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
 `scripts/test/06-origin-headers.sh` は User-Agent の期待値を変えた。
 
 ## リリース

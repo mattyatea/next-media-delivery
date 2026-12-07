@@ -4,10 +4,10 @@
 # Source image: 640x480 (横長, アスペクト比 4:3)
 # Variants tested: avatar, emoji, preview, badge, static
 #
-# fitDimensions rules (avatar/emoji/preview):
-#   ratio = min(maxW/640, maxH/480)
-#   avatar  (320x320): ratio = min(320/640, 320/480) = min(0.5, 0.666) = 0.5 → 320x240
-#   emoji   (128x128): ratio = min(128/640, 128/480) = min(0.2, 0.266) = 0.2 → 128x96
+# fitDimensions rules (preview is a 200x200 box; avatar/emoji cap the HEIGHT only,
+# like Misskey's media proxy, so a wide image keeps its width):
+#   avatar  (height 320): ratio = 320/480 = 0.666 → 426x320
+#   emoji   (height 128): ratio = 128/480 = 0.266 → 170x128
 #   preview (200x200): ratio = min(200/640, 200/480) = min(0.312, 0.416) = 0.312 → 200x150 (rounded)
 #   badge   (96x96):   embed=true → exact 96x96
 #   static:            WebP, original dimensions (640x480)
@@ -22,7 +22,7 @@ BASE_URL="${ORIGIN_BASE}"
 #                     <dim_check_fn> [args...]
 # We inline each test for clarity.
 
-# ---- avatar (WebP, 320x240) ----
+# ---- avatar (WebP, 426x320) ----
 test_avatar() {
   local encoded url body_file
   encoded=$(encode_url "${BASE_URL}/test-large.png")
@@ -42,13 +42,13 @@ test_avatar() {
 
   body_file=$(mktemp).webp
   curl -sf "$url" -o "$body_file"
-  assert_image_dimensions          "320x240" "$body_file" "dimensions (320x240)"         || ok=1
+  assert_image_dimensions          "426x320" "$body_file" "dimensions (426x320)"         || ok=1
   assert_aspect_ratio_preserved    640 480   "$body_file" "aspect ratio preserved (4:3)" || ok=1
   rm -f "$body_file"
   return $ok
 }
 
-# ---- emoji (WebP, 128x96) ----
+# ---- emoji (WebP, 170x128) ----
 test_emoji() {
   local encoded url body_file
   encoded=$(encode_url "${BASE_URL}/test-large.png")
@@ -63,7 +63,7 @@ test_emoji() {
 
   body_file=$(mktemp).webp
   curl -sf "$url" -o "$body_file"
-  assert_image_dimensions       "128x96" "$body_file" "dimensions (128x96)"          || ok=1
+  assert_image_dimensions       "170x128" "$body_file" "dimensions (170x128)"          || ok=1
   assert_aspect_ratio_preserved 640 480  "$body_file" "aspect ratio preserved (4:3)" || ok=1
   rm -f "$body_file"
   return $ok
@@ -175,8 +175,8 @@ test_format_avif() {
   return $ok
 }
 
-run_test "05a: avatar  — WebP 320x240, aspect ratio preserved" test_avatar
-run_test "05b: emoji   — WebP 128x96,  aspect ratio preserved" test_emoji
+run_test "05a: avatar  — WebP 426x320, aspect ratio preserved" test_avatar
+run_test "05b: emoji   — WebP 170x128, aspect ratio preserved" test_emoji
 run_test "05c: preview — WebP 200x150, aspect ratio preserved" test_preview
 run_test "05d: badge   — PNG  96x96,   exact fit"              test_badge
 run_test "05e: static  — WebP 640x480, no resize"              test_static
