@@ -207,20 +207,35 @@ func passthrough(data []byte) *Result {
 	return &Result{Data: data, ContentType: "image/" + mime}
 }
 
+// staticMaxDimension caps the long edge of a static thumbnail. Misskey uses
+// static.webp as the thumbnail URL of remote files and draws it at up to ~740
+// CSS px (≈1480 device px on a 2x screen), so 2048 keeps every pixel it can use
+// without serving the full original: a 4000x800 photo becomes 2048x410 instead
+// of a ~850 KiB 4000x800 WebP. It is also the cap media-proxy-rs used
+// (max_pixels: 2048). Smaller images are not enlarged.
+const staticMaxDimension = 2048
+
 // convertStatic extracts the first frame of an animated image (GIF/WebP)
-// and returns it as a static WebP.
+// and returns it as a static WebP, capped at staticMaxDimension.
 // Strategy: write as WEBP with quality settings; libvips collapses animated
 // sources to a single frame when the target format doesn't support animation
 // (WEBP save in non-animated mode). For GIF we strip via a first-pass resize.
 func (c *BimgConverter) convertStatic(data []byte) (*Result, error) {
-	// First convert to PNG (lossless, single frame) then to WebP.
-	// This forces libvips to flatten animation.
-	intermediate, err := bimg.NewImage(data).Process(bimg.Options{
-		Type: bimg.PNG,
-	})
+	img := bimg.NewImage(data)
+	size, err := img.Size()
+	if err != nil {
+		return nil, fmt.Errorf("converter: get size: %w", err)
+	}
+
+	// First convert to PNG (lossless, single frame) and shrink in the same
+	// pass. This forces libvips to flatten animation, and doing the shrink
+	// here keeps a huge source from becoming a huge intermediate PNG.
+	opts := bimg.Options{Type: bimg.PNG}
+	setResize(&opts, size, staticMaxDimension, staticMaxDimension)
+	intermediate, err := img.Process(opts)
 	if err != nil {
 		// Fallback: try direct WebP conversion.
-		return c.convertWebP(data, 0, 0)
+		return c.convertWebP(data, staticMaxDimension, staticMaxDimension)
 	}
 	return c.convertWebP(intermediate, 0, 0)
 }
