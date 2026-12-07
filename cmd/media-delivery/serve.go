@@ -83,9 +83,22 @@ func runServe(_ *cobra.Command, _ []string) error {
 		cfg.Security.BlacklistFile,
 	)
 
+	// The shared proxy's own name (CDN_NAME) and the tenants' /proxy/ are
+	// unwrapped instead of fetched (fork addition). The fetcher uses the same
+	// matcher on redirect targets: an instance's avatar route redirects to the
+	// shared proxy, which must be unwrapped rather than refused.
+	var unwrapper *unwrap.Unwrapper
+	if cfg.Server.CDNName != "" || len(cfg.Security.UnwrapHosts) > 0 {
+		var self []string
+		if cfg.Server.CDNName != "" {
+			self = []string{cfg.Server.CDNName}
+		}
+		unwrapper = unwrap.New(self, cfg.Security.UnwrapHosts, cfg.Security.UnwrapMaxDepth)
+	}
+
 	// HTTP fetcher with SSRF guard. The blacklist is also enforced on
 	// redirect targets and on the IPs the fetcher connects to.
-	fetch := fetcher.New(fetcher.Config{
+	fetchCfg := fetcher.Config{
 		Timeout:             cfg.Fetch.Timeout,
 		MaxRedirects:        cfg.Fetch.MaxRedirects,
 		MaxFileSize:         cfg.Fetch.MaxFileSize,
@@ -94,7 +107,11 @@ func runServe(_ *cobra.Command, _ []string) error {
 		Version:             version,
 		UserAgent:           cfg.Fetch.UserAgent,
 		Denylist:            bl,
-	})
+	}
+	if unwrapper != nil {
+		fetchCfg.Proxies = unwrapper
+	}
+	fetch := fetcher.New(fetchCfg)
 
 	// Image converter (libvips).
 	conv := converter.New(converter.Config{
@@ -128,17 +145,6 @@ func runServe(_ *cobra.Command, _ []string) error {
 	// so that all background goroutines exit cleanly before the process ends.
 	ctx, cancelBg := contextWithCancel()
 	defer cancelBg()
-
-	// The shared proxy's own name (CDN_NAME) and the tenants' /proxy/ are
-	// unwrapped instead of fetched (fork addition).
-	var unwrapper *unwrap.Unwrapper
-	if cfg.Server.CDNName != "" || len(cfg.Security.UnwrapHosts) > 0 {
-		var self []string
-		if cfg.Server.CDNName != "" {
-			self = []string{cfg.Server.CDNName}
-		}
-		unwrapper = unwrap.New(self, cfg.Security.UnwrapHosts, cfg.Security.UnwrapMaxDepth)
-	}
 
 	var backoff *ratelimit.HostBackoff
 	if cfg.RateLimit.HostBackoff {

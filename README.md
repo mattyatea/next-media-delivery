@@ -158,6 +158,15 @@ Misskey は、リモートのアバターなどの URL を、自分の `/proxy/`
 入れ子は `UNWRAP_MAX_DEPTH`（既定 5）段まで外す。超えたら 403（`L1=DENY/BAD_REQ`）。
 外した結果のキャッシュキーは、元画像を同じ variant で直接求めたときと同じになる（例：外側の `static=1` と内側の `avatar=1` で `avatar-static`）。
 
+同じことは、`?url=` ではなく **オリジンからのリダイレクト**でも起きる（フォークで追加）。
+テナントの `/avatar/@user@host` は、その利用者のアバターを共有プロキシ（またはテナントの `/proxy/`）へ 302 で送る。
+リダイレクトをそのままたどると、共有プロキシ自身（ブラックリスト入り）に当たって 403 になっていた。
+
+そこで、リダイレクト先が自分たちのプロキシ（`CDN_NAME` のホスト、または `UNWRAP_PROXY_HOSTS` の `/proxy/`）で `url` を持つときは、リダイレクトをたどらずに中の `url` とフラグを取り出し、元画像を直接取る。
+段数は `UNWRAP_MAX_DEPTH` で区切り、超えたら 403（`L1=DENY/BAD_REQ`）。
+リダイレクト先のホストがブラックリストにあっても、この判定が先に効く（プロキシへ戻るリダイレクトは「ループを外す対象」で、取得禁止のオリジンではない）。
+取り出した URL は、ほかのリクエストと同じくブラックリストと SSRF の検査（接続先 IP）を通る。
+
 ### fallback 画像
 
 `fallback` 指定時、オリジンエラー（404・タイムアウト等）の場合にダミー画像を200で返す。
@@ -248,8 +257,10 @@ GET /proxy/{filename}?url=...&avatar=1
       noAnim は `static` パラメータの有無。emoji/avatar と併用された場合に
       アニメーション原本パススルーを抑止する
   2.  スキーム検証   → http/https 以外は即 403
-  3.  キャッシュキー → SHA256(url + "|" + variant + "|" + format)
+  3.  キャッシュキー → SHA256(url + "|" + variant + "|" + format [+ "|k<版>"])
       variant は emoji/avatar + noAnim の場合のみ emoji-static/avatar-static
+      emoji/avatar（-static を含む）だけ、変換を変えたときに古い L1/L2 の結果を
+      引かないようキーに版（現在 k2）を付ける（フォークで追加）
   4.  NegativeCache  → HIT: Nmd-Cache="L1=HIT/NEGATIVE4XX|5XX"、404/503 を返す
   6.  CircuitBreaker → DENY: Nmd-Cache="L1=DENY/WAIT"、503 を返す
   7.  Blacklist      → DENY: Nmd-Cache="L1=DENY/BAD_DOMAIN"、403 を返す
@@ -353,6 +364,10 @@ key = SHA256(url + "|" + "raw"          + "|" + "webp")  // 無変換
 ```
 
 同じ URL・variant でもフォーマットが異なれば別エントリとして保存される。
+
+`emoji` / `avatar`（`-static` を含む）は、キーの末尾に版（`|k2`）を付ける（フォークで追加）。
+縮小の基準を四角い枠から高さ基準に変えたとき（0.1.13-nanasphere.6）に、Pod と L2 に残っていた小さい結果を引かないようにするためで、ほかの variant のキーは変えない（温かいキャッシュを残す）。
+変換を変えたら `internal/cachekey/cachekey.go` の `keyVersions` を上げる。エッジ（Cloudflare）はパスの書き換え（`/proxy/e2/`・`/proxy/a2/`）で別のキーにする。
 
 variant 文字列は `raw` / `emoji` / `avatar` / `preview` / `badge` / `static` / `ogp` に加え、`emoji-static` / `avatar-static` の9種類。`emoji` / `avatar` はアニメーション入力を原本のまま返すのに対し `emoji-static` / `avatar-static` は静止画を返すため、別エントリとして分離する必要がある（[アニメーション画像の扱い](#アニメーション画像の扱い)参照）。
 

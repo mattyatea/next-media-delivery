@@ -83,6 +83,13 @@ func NewProxyHandler(deps Deps) *ProxyHandler {
 }
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.serve(w, r, 0)
+}
+
+// serve handles one request. depth counts redirects to our own proxies that
+// have been unwrapped so far (fork addition); it bounds a redirect chain that
+// only bounces back to the proxy.
+func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) {
 	// 0. Unwrap ?url= that points at our own proxies (fork addition): a
 	// tenant's /proxy/ or the shared proxy itself. The innermost URL is
 	// fetched directly with the variant flags of every level merged.
@@ -306,7 +313,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if debug {
 		val, err := h.sharedFetch(key, rawURL, v, f, domain, debug, parsed.NoAnim)
 		if err != nil {
-			h.handleOriginError(ctx, w, key, rawURL, err, xcachePrefix, wantFallback, 0, v, vkey)
+			h.handleFetchError(ctx, w, r, depth, key, rawURL, err, xcachePrefix, wantFallback, 0, v, vkey)
 			return
 		}
 		sfVal = val
@@ -321,7 +328,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case res := <-ch:
 			if res.Err != nil {
-				h.handleOriginError(ctx, w, key, rawURL, res.Err, xcachePrefix, wantFallback, 0, v, vkey)
+				h.handleFetchError(ctx, w, r, depth, key, rawURL, res.Err, xcachePrefix, wantFallback, 0, v, vkey)
 				return
 			}
 			sfVal = res.Val.(*sfResult)
@@ -339,7 +346,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Origin returned an error (4xx/5xx); fetchDur is still valid.
 	if sfVal.originErr != nil {
-		h.handleOriginError(ctx, w, key, rawURL, sfVal.originErr, xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
+		h.handleFetchError(ctx, w, r, depth, key, rawURL, sfVal.originErr, xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
 		return
 	}
 
@@ -407,6 +414,13 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 	result, err := h.deps.Fetcher.Fetch(ctx, rawURL)
 	fetchDur := time.Since(t0)
 	if err != nil {
+		// The origin redirected to one of our own proxies instead of to the
+		// media (fork addition): unwrap it in the handler, with the variant
+		// flags of the redirect merged in.
+		var pr *fetcher.ProxyRedirectError
+		if errors.As(err, &pr) {
+			return &sfResult{fetchDur: fetchDur, originErr: pr}, nil
+		}
 		if errors.Is(err, fetcher.ErrFileTooLarge) {
 			return &sfResult{fetchDur: fetchDur, originErr: &fileTooLargeError{}}, nil
 		}
@@ -535,6 +549,47 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		originSize:   result.Size,
 		originFormat: originFormat,
 	}, nil
+}
+
+// handleFetchError dispatches a fetch-level error: a redirect to one of our
+// own proxies is unwrapped and the request is served again with the inner URL
+// (fork addition); everything else goes to handleOriginError.
+func (h *ProxyHandler) handleFetchError(ctx context.Context, w http.ResponseWriter, r *http.Request, depth int, key, rawURL string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
+	var pr *fetcher.ProxyRedirectError
+	if errors.As(err, &pr) {
+		h.serveProxyRedirect(w, r, depth, pr)
+		return
+	}
+	h.handleOriginError(ctx, w, key, rawURL, err, xcachePrefix, wantFallback, fetchDur, v, vkey)
+}
+
+// serveProxyRedirect serves the request again with the URL that a redirect to
+// one of our own proxies pointed at, merging the redirect's variant flags.
+// depth bounds the chain; the final URL still goes through the blacklist and
+// the SSRF checks like any other origin.
+func (h *ProxyHandler) serveProxyRedirect(w http.ResponseWriter, r *http.Request, depth int, pr *fetcher.ProxyRedirectError) {
+	limit := h.deps.Cfg.Security.UnwrapMaxDepth
+	if limit <= 0 {
+		limit = 5
+	}
+	if depth >= limit {
+		slog.Warn("redirect to own proxy nested too deeply", "url", pr.URL, "depth", depth)
+		response.WriteError(w, http.StatusForbidden,
+			h.deps.Cfg.Cache.ControlDeny,
+			"L1=DENY/BAD_REQ",
+			"", "raw")
+		return
+	}
+	q := make(url.Values, len(r.URL.Query())+len(pr.Flags))
+	for k, vals := range r.URL.Query() {
+		q[k] = append([]string(nil), vals...)
+	}
+	unwrap.MergeVariantFlags(q, pr.Flags)
+	q.Set("url", pr.URL)
+	r2 := r.Clone(r.Context())
+	r2.URL.RawQuery = q.Encode()
+	slog.Info("unwrapped redirect to own proxy", "url", pr.URL, "depth", depth+1)
+	h.serve(w, r2, depth+1)
 }
 
 func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWriter, key, rawURL string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
