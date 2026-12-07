@@ -308,6 +308,19 @@ GET /proxy/{filename}?url=...&avatar=1
 - Lifecycle Rule でオブジェクトを自動削除（`S3_LIFECYCLE_DAYS` に合わせてバケット側の事前設定を想定）
 - L2 への書き込みは必ず非同期とし、gorouting で実行。レスポンスタイムに影響しないようにする（fire-and-forget）
 
+### L2: 共有ファイルシステム（フォークで追加、`L2_BACKEND=fs`）
+
+S3 の代わりに、すべての Pod がマウントする共有のディレクトリ（NFS の ReadWriteMany のボリュームなど）を L2 にする。
+S3 の L2 と同じ口（`internal/cache/l2` の `Store`）で、`L2_BACKEND=fs` と `L2_FS_DIR` で選ぶ。
+L1 と L2 に無いときだけオリジンへ取りに行き、成功した応答だけを L2 に置く（エラー・fallback のダミー画像・変換できなかった元画像は置かない）。
+
+- 1 つのキーは 1 つのファイル（先頭の 1 行に形式と保存した時刻、その後に本文）。置き場所はキーの先頭 2 文字・次の 2 文字の 2 段のディレクトリ。
+- 書き込みは一時ファイル → rename なので、2 つの Pod が同じキーを同時に書いても、壊れたファイルは見えない。
+- 読んだとき、ファイルの更新時刻が `L2_FS_TOUCH_AFTER`（既定 24 時間）より古ければ新しくする（毎回は書かない）。更新時刻が「最後に使われた時刻」になる。
+- 掃除（`L2_FS_CLEAN_INTERVAL` ごと、既定 1 時間）：更新時刻が `L2_FS_TTL`（既定 90 日）より古いものを消し、合計が `L2_FS_MAX_BYTES` を超えていれば古い順に `L2_FS_TARGET_BYTES`（既定は上限の 9 割）まで消す。1 時間より古い一時ファイルも消す。ロックファイル（`.cleanup.lock`）で、同時に掃除するのは 1 つの Pod だけにする（3 周期より古いロックは、止まった Pod のものとして取り直す）。両方が掃除しても壊れない。
+- NAS が遅い・止まっているとき：NFS の hard マウントでは、ファイル操作が戻らないことがある。読み書きはそれぞれ別のゴルーチンで行い、`L2_FS_READ_TIMEOUT`（既定 2 秒）・`L2_FS_WRITE_TIMEOUT`（既定 10 秒）を過ぎたら待つのをやめる（読み込みは L2 に無いものとしてオリジンへ、書き込みは捨てる）。同時に L2 を触る数は `L2_FS_MAX_INFLIGHT`（既定 16）までで、すべてが戻らない操作でふさがっているときは L2 を飛ばす。戻らない操作のゴルーチンはその数までしか溜まらない。時間切れ・飛ばした数・失敗は、30 秒に 1 回まで WARN のログに出す。
+- `L2_FS_MAX_OBJECT_BYTES`（既定 32MiB）より大きいもの（動画など）は置かない。
+
 ### L2 オブジェクトの延命（擬似 last-accessed TTL）
 
 厳密でない「最終アクセスから N 日」を以下で実現する:
@@ -661,6 +674,17 @@ Negative Cache (142 entries):
 | `RATELIMIT_RETRY_DEFAULT` | `60s` | 429 の保持時間の既定・上限（ルールの無いホスト）。フォークで追加。[429 の扱い](#429-の扱いフォークで追加) |
 | `RATELIMIT_RETRY_HOSTS` | — | ホストごとの 429 の保持時間（`misskey.io=60s,*.example.com=2m`）。フォークで追加 |
 | `RATELIMIT_HOST_BACKOFF` | `true` | 429 を返したホストに、窓の間はリクエストを送らない。フォークで追加 |
+| `L2_BACKEND` | — | `fs` で共有ファイルシステムの L2 を使う。空なら本家どおり。フォークで追加 |
+| `L2_FS_DIR` | — | L2 のディレクトリ（`L2_BACKEND=fs` のとき必須） |
+| `L2_FS_MAX_BYTES` | `10GiB` | L2 の合計の上限（掃除で古い順に消す） |
+| `L2_FS_TARGET_BYTES` | 上限の 9 割 | 上限を超えたときに消して戻す量 |
+| `L2_FS_TTL` | `2160h`（90 日） | 最後に使われてからこの時間たったものを消す |
+| `L2_FS_TOUCH_AFTER` | `24h` | 読んだときに更新時刻を新しくする間隔 |
+| `L2_FS_READ_TIMEOUT` | `2s` | L2 の読み込みを待つ上限。過ぎたらオリジンへ |
+| `L2_FS_WRITE_TIMEOUT` | `10s` | L2 の書き込みを待つ上限。過ぎたら捨てる |
+| `L2_FS_MAX_INFLIGHT` | `16` | 同時に L2 を触る数の上限 |
+| `L2_FS_MAX_OBJECT_BYTES` | `32MiB` | これより大きいものは L2 に置かない |
+| `L2_FS_CLEAN_INTERVAL` | `1h` | 掃除の間隔 |
 | `UNWRAP_PROXY_HOSTS` | — | `/proxy/` がこのプロキシへリダイレクトする Misskey のホスト（カンマ区切り、サブドメインも対象）。`?url=` がそこを指していれば中の URL を直接取る。`CDN_NAME` のホストは常に対象。フォークで追加 |
 | `UNWRAP_MAX_DEPTH` | `5` | 上の入れ子を外す段数の上限。フォークで追加 |
 | `FETCH_USER_AGENT` | `nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)` | オリジンへの User-Agent。`{version}` はビルドの版に置き換える。フォークで追加 |

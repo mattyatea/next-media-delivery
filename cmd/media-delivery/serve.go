@@ -57,6 +57,13 @@ func runServe(_ *cobra.Command, _ []string) error {
 
 	// L2 object storage (NoopStore until Phase 3).
 	var l2Store l2.Store = l2.NewNoopStore()
+	// Fork addition: L2 on a shared filesystem (NFS).
+	var l2fs *l2.FSStore
+	if cfg.L2.Backend == "fs" {
+		l2fs = l2.NewFSStore(cfg.L2.FS)
+		l2Store = l2fs
+		slog.Info("l2: filesystem backend", "dir", cfg.L2.FS.Dir, "max_bytes", cfg.L2.FS.MaxBytes, "ttl", cfg.L2.FS.TTL)
+	}
 	// TODO Phase 3: if cfg.S3.Enabled { l2Store = l2.NewS3Store(cfg.S3) }
 
 	// In-memory state stores.
@@ -190,6 +197,9 @@ func runServe(_ *cobra.Command, _ []string) error {
 		5*time.Minute,
 	).Run(ctx)
 	go runNegCacheGC(ctx, negCache)
+	if l2fs != nil {
+		go l2fs.RunCleaner(ctx)
+	}
 	if backoff != nil {
 		go runBackoffGC(ctx, backoff)
 	}

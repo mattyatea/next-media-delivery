@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/highemerly/media-delivery/internal/cache/l2"
 	"github.com/highemerly/media-delivery/internal/ratelimit"
 )
 
@@ -22,6 +23,7 @@ type Config struct {
 	Fallback FallbackConfig
 	Security SecurityConfig
 	RateLimit RateLimitConfig
+	L2        L2Config
 	Log      LogConfig
 }
 
@@ -74,6 +76,14 @@ type FetchConfig struct {
 	// addition). "{version}" is replaced with the build version. Empty means
 	// the built-in default.
 	UserAgent string
+}
+
+// L2Config selects the L2 backend (fork addition). Backend "fs" stores L2
+// on a shared filesystem (an NFS volume); "" keeps the upstream behaviour
+// (S3_ENABLED, not implemented upstream yet).
+type L2Config struct {
+	Backend string
+	FS      l2.FSConfig
 }
 
 // RateLimitConfig controls how long an origin's 429 is remembered (fork
@@ -177,6 +187,20 @@ func Load() (*Config, error) {
 	cfg.Fetch.MaxFileSize = getEnvBytes("MAX_FILE_SIZE", 250*1024*1024) // 250MiB
 	cfg.Fetch.UserAgent = os.Getenv("FETCH_USER_AGENT")
 
+	cfg.L2.Backend = os.Getenv("L2_BACKEND")
+	cfg.L2.FS = l2.FSConfig{
+		Dir:            os.Getenv("L2_FS_DIR"),
+		MaxBytes:       getEnvBytes("L2_FS_MAX_BYTES", 10*1024*1024*1024),
+		TargetBytes:    getEnvBytes("L2_FS_TARGET_BYTES", 0),
+		TTL:            getEnvDuration("L2_FS_TTL", 90*24*time.Hour),
+		TouchAfter:     getEnvDuration("L2_FS_TOUCH_AFTER", 24*time.Hour),
+		ReadTimeout:    getEnvDuration("L2_FS_READ_TIMEOUT", 2*time.Second),
+		WriteTimeout:   getEnvDuration("L2_FS_WRITE_TIMEOUT", 10*time.Second),
+		MaxInflight:    getEnvInt("L2_FS_MAX_INFLIGHT", 16),
+		MaxObjectBytes: getEnvBytes("L2_FS_MAX_OBJECT_BYTES", 32*1024*1024),
+		CleanInterval:  getEnvDuration("L2_FS_CLEAN_INTERVAL", time.Hour),
+	}
+
 	cfg.RateLimit.Default = getEnvDuration("RATELIMIT_RETRY_DEFAULT", 60*time.Second)
 	rules, err := ratelimit.ParseRules(os.Getenv("RATELIMIT_RETRY_HOSTS"))
 	if err != nil {
@@ -246,6 +270,18 @@ func (c *Config) validate() error {
 		if c.S3.Bucket == "" {
 			return fmt.Errorf("S3_BUCKET is required when S3_ENABLED=true")
 		}
+	}
+	switch c.L2.Backend {
+	case "":
+	case "fs":
+		if c.L2.FS.Dir == "" {
+			return fmt.Errorf("L2_FS_DIR is required when L2_BACKEND=fs")
+		}
+		if c.L2.FS.MaxBytes <= 0 {
+			return fmt.Errorf("L2_FS_MAX_BYTES must be positive")
+		}
+	default:
+		return fmt.Errorf("L2_BACKEND %q: want \"fs\" or empty", c.L2.Backend)
 	}
 	if c.RateLimit.Default < ratelimit.MinRetry {
 		return fmt.Errorf("RATELIMIT_RETRY_DEFAULT (%s) must be at least %s", c.RateLimit.Default, ratelimit.MinRetry)
