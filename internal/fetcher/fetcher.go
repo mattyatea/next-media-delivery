@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,6 +22,29 @@ var ErrFileTooLarge = errors.New("file too large")
 // ErrDenied is returned (wrapped) when a redirect target or a dialed IP is on
 // the origin blacklist.
 var ErrDenied = errors.New("origin denied by blacklist")
+
+// ProxyRedirectError is returned when an origin redirects to one of our own
+// proxies instead of to the media (fork addition). An instance's avatar route
+// answers with a redirect to the shared proxy (or to its own /proxy/), which
+// the proxy must not fetch: it would either hit itself or take a detour
+// through another tenant. The handler unwraps this error, merges Flags into
+// the request, and fetches URL directly.
+type ProxyRedirectError struct {
+	URL   string
+	Flags url.Values
+}
+
+func (e *ProxyRedirectError) Error() string {
+	return "redirect to own proxy: " + e.URL
+}
+
+// ProxyMatcher reports whether a URL is one of our own proxy URLs and returns
+// its query. The fetcher checks every redirect target with it before the
+// denylist, so a redirect to the shared proxy (which is blacklisted as an
+// origin) is unwrapped rather than refused.
+type ProxyMatcher interface {
+	Match(*url.URL) (url.Values, bool)
+}
 
 // Denylist is the origin blacklist as seen by the fetcher. The handler checks
 // the requested URL's host before fetching; the fetcher additionally checks
@@ -64,6 +88,8 @@ type Config struct {
 	Version             string   // app version embedded in User-Agent; defaults to "dev"
 	UserAgent           string   // User-Agent template; "{version}" is replaced. Empty = DefaultUserAgent
 	Denylist            Denylist // optional origin blacklist
+	// Proxies recognises redirects to our own proxies (fork addition).
+	Proxies ProxyMatcher
 }
 
 // HTTPFetcher is a production Fetcher with redirect limit and SSRF guard.
@@ -86,6 +112,13 @@ func New(cfg Config) *HTTPFetcher {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= redirectsLeft {
 				return fmt.Errorf("stopped after %d redirects", redirectsLeft)
+			}
+			// A redirect to our own proxy is a loop to unwrap, not a forbidden
+			// origin: check it before the denylist (fork addition).
+			if cfg.Proxies != nil {
+				if q, ok := cfg.Proxies.Match(req.URL); ok {
+					return &ProxyRedirectError{URL: q.Get("url"), Flags: q}
+				}
 			}
 			if cfg.Denylist != nil && cfg.Denylist.DeniesHost(req.URL.Hostname()) {
 				return fmt.Errorf("%w: redirect to %s", ErrDenied, req.URL.Hostname())

@@ -26,6 +26,21 @@ var ErrTooDeep = errors.New("unwrap: proxy URL nested too deeply")
 // merged from every level; the handler's usual priority then applies.
 var variantFlags = []string{"emoji", "avatar", "preview", "badge", "static", "ogp"}
 
+// MergeVariantFlags copies the variant flags present in src into dst when dst
+// does not set them already, so the outer request's flags win. It returns dst.
+func MergeVariantFlags(dst, src url.Values) url.Values {
+	for _, f := range variantFlags {
+		if _, ok := src[f]; !ok {
+			continue
+		}
+		if _, already := dst[f]; already {
+			continue
+		}
+		dst.Set(f, src.Get(f))
+	}
+	return dst
+}
+
 // Unwrapper knows which hosts are our proxies.
 type Unwrapper struct {
 	// self are the shared proxy's own host names: any path with ?url= is a
@@ -78,6 +93,21 @@ func (w *Unwrapper) isProxyURL(u *url.URL) bool {
 	return matches(host, w.tenants) && strings.HasPrefix(u.EscapedPath(), "/proxy/")
 }
 
+// Match returns the query of u when u is a request to one of our proxies and
+// carries an inner url. The fetcher uses it on redirect targets (fork
+// addition): a redirect to the shared proxy or a tenant's /proxy/ is unwrapped
+// instead of followed, so it is not mistaken for a forbidden origin.
+func (w *Unwrapper) Match(u *url.URL) (url.Values, bool) {
+	if w == nil || !w.isProxyURL(u) {
+		return nil, false
+	}
+	q := u.Query()
+	if q.Get("url") == "" {
+		return nil, false
+	}
+	return q, true
+}
+
 // Unwrap returns q with url replaced by the innermost non-proxy URL and the
 // variant flags of every level merged in. depth is the number of levels
 // removed (0 = q is returned unchanged).
@@ -103,13 +133,7 @@ func (w *Unwrapper) Unwrap(q url.Values) (out url.Values, depth int, err error) 
 		if merged == nil {
 			merged = cloneValues(q)
 		}
-		for _, f := range variantFlags {
-			if _, ok := inner[f]; ok {
-				if _, already := merged[f]; !already {
-					merged.Set(f, inner.Get(f))
-				}
-			}
-		}
+		MergeVariantFlags(merged, inner)
 		raw = next
 		depth++
 	}
