@@ -42,7 +42,7 @@ test_emoji_apng() {
   return $ok
 }
 
-# ---- emoji + static=1 + APNG → 128x96 WebP 静止画 ----
+# ---- emoji + static=1 + APNG → 170x128 WebP 静止画（高さだけをそろえる） ----
 test_emoji_static_apng() {
   local encoded url body_file
   encoded=$(encode_url "${BASE_URL}/test-anim.png")
@@ -57,7 +57,7 @@ test_emoji_static_apng() {
 
   body_file=$(mktemp).webp
   curl -sf "$url" -o "$body_file"
-  assert_image_dimensions "128x96" "$body_file" "dimensions (128x96)" || ok=1
+  assert_image_dimensions "170x128" "$body_file" "dimensions (170x128)" || ok=1
   assert_not_animated              "$body_file" "静止画化"            || ok=1
   rm -f "$body_file"
   return $ok
@@ -248,13 +248,13 @@ test_still_png_unchanged() {
 
   body_file=$(mktemp).webp
   curl -sf "$url" -o "$body_file"
-  assert_image_dimensions "128x96" "$body_file" "dimensions (128x96)" || ok=1
+  assert_image_dimensions "170x128" "$body_file" "dimensions (170x128)" || ok=1
   rm -f "$body_file"
   return $ok
 }
 
 run_test "16a: emoji  + APNG          — 原本パススルー（240x180・アニメ維持）" test_emoji_apng
-run_test "16b: emoji  + static=1 + APNG — WebP 128x96 静止画"                  test_emoji_static_apng
+run_test "16b: emoji  + static=1 + APNG — WebP 170x128 静止画"                 test_emoji_static_apng
 run_test "16c: avatar + アニメGIF      — 原本パススルー（image/gif）"          test_avatar_gif
 run_test "16d: avatar + static=1 + GIF — WebP 静止画"                          test_avatar_static_gif
 run_test "16e: emoji  + アニメWebP     — 原本パススルー（縮小されない）"       test_emoji_animated_webp

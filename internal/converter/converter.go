@@ -139,10 +139,10 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 		return c.convertPNG(req.Data, 96, 96)
 
 	case variant.Emoji:
-		return c.convertToFormat(req.Data, 128, 128, req.Format)
+		return c.convertToFormat(req.Data, maxResizeWidth, emojiHeight, req.Format)
 
 	case variant.Avatar:
-		return c.convertToFormat(req.Data, 320, 320, req.Format)
+		return c.convertToFormat(req.Data, maxResizeWidth, avatarHeight, req.Format)
 
 	case variant.Preview:
 		return c.convertToFormat(req.Data, 200, 200, req.Format)
@@ -225,6 +225,22 @@ func (c *BimgConverter) convertStatic(data []byte) (*Result, error) {
 	return c.convertWebP(intermediate, 0, 0)
 }
 
+// Emoji and avatar geometry follows Misskey's media proxy (and media-proxy-rs):
+// the height is capped and the width follows the aspect ratio. Fitting into a
+// square box instead would shrink the long edge of a wide image — a 4000x800
+// custom emoji came out 128x25 where Misskey returns 640x128 — and the client
+// then drew it wider than the 128px we had, which looked blurry on high-DPI
+// screens. Small images are never enlarged (see fitDimensions).
+const (
+	emojiHeight  = 128
+	avatarHeight = 320
+
+	// maxResizeWidth is only a guard against absurd inputs (media-proxy-rs
+	// used the same 16383 as its WEBP_MAX_DIMENSION; libvips refuses wider
+	// images anyway). A wide emoji keeps its real width up to this.
+	maxResizeWidth = 16383
+)
+
 // convertToFormat dispatches to convertAVIF or convertWebP based on the requested format.
 func (c *BimgConverter) convertToFormat(data []byte, maxW, maxH int, f format.OutputFormat) (*Result, error) {
 	if f == format.AVIF {
@@ -246,8 +262,7 @@ func (c *BimgConverter) convertAVIF(data []byte, maxW, maxH int) (*Result, error
 		if err != nil {
 			return nil, fmt.Errorf("converter: get size: %w", err)
 		}
-		opts.Width, opts.Height = fitDimensions(size.Width, size.Height, maxW, maxH)
-		opts.Embed = false
+		setResize(&opts, size, maxW, maxH)
 	}
 
 	out, err := bimg.NewImage(data).Process(opts)
@@ -269,8 +284,7 @@ func (c *BimgConverter) convertWebP(data []byte, maxW, maxH int) (*Result, error
 		if err != nil {
 			return nil, fmt.Errorf("converter: get size: %w", err)
 		}
-		opts.Width, opts.Height = fitDimensions(size.Width, size.Height, maxW, maxH)
-		opts.Embed = false
+		setResize(&opts, size, maxW, maxH)
 	}
 
 	out, err := bimg.NewImage(data).Process(opts)
@@ -300,15 +314,13 @@ func (c *BimgConverter) convertOGP(data []byte) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("converter: get size: %w", err)
 	}
-	w, h := fitDimensions(size.Width, size.Height, ogpMaxWidth, ogpMaxHeight)
-	out, err := bimg.NewImage(data).Process(bimg.Options{
+	opts := bimg.Options{
 		Type:          bimg.WEBP,
 		Quality:       c.cfg.WebPQuality,
-		Width:         w,
-		Height:        h,
-		Embed:         false,
 		StripMetadata: true,
-	})
+	}
+	setResize(&opts, size, ogpMaxWidth, ogpMaxHeight)
+	out, err := bimg.NewImage(data).Process(opts)
 	if err != nil {
 		return nil, fmt.Errorf("converter: ogp: %w", err)
 	}
@@ -330,9 +342,22 @@ func (c *BimgConverter) convertPNG(data []byte, w, h int) (*Result, error) {
 	return &Result{Data: out, ContentType: "image/png"}, nil
 }
 
+// setResize applies the output size only when the image actually has to
+// change. Passing Width/Height equal to the source makes bimg take its Force
+// path, which resamples the image through vips_affine(1, 1) for nothing; an
+// emoji that already fits is only re-encoded now.
+func setResize(opts *bimg.Options, size bimg.ImageSize, maxW, maxH int) {
+	w, h := fitDimensions(size.Width, size.Height, maxW, maxH)
+	if w == size.Width && h == size.Height {
+		return
+	}
+	opts.Width, opts.Height = w, h
+	opts.Embed = false
+}
+
 // fitDimensions scales (srcW, srcH) so that it fits within (maxW, maxH)
 // while preserving aspect ratio. Returns the output dimensions.
-// If the image already fits, returns the original dimensions.
+// If the image already fits, returns the original dimensions (no enlargement).
 func fitDimensions(srcW, srcH, maxW, maxH int) (int, int) {
 	if maxW == 0 && maxH == 0 {
 		return srcW, srcH

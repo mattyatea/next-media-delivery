@@ -7,8 +7,8 @@ type Variant int
 
 const (
 	Raw     Variant = iota // no transformation, return original
-	Emoji                  // ≤128×128 WebP
-	Avatar                 // ≤320×320 WebP
+	Emoji                  // height ≤128 WebP, width follows the aspect ratio
+	Avatar                 // height ≤320 WebP, width follows the aspect ratio
 	Preview                // ≤200×200 WebP
 	Badge                  // 96×96 PNG
 	Static                 // first frame only WebP (for animated images)
