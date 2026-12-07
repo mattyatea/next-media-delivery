@@ -138,6 +138,20 @@ RATELIMIT_RETRY_DEFAULT=120s
 RATELIMIT_RETRY_HOSTS=misskey.io=60s,misskeyusercontent.com=60s
 ```
 
+### 自分たちのプロキシを指す URL（フォークで追加）
+
+Misskey は、リモートのアバターなどの URL を、自分の `/proxy/` を通した形（`https://<テナント>/proxy/avatar.webp?url=<元画像>&avatar=1`）で保存していることがある。
+クライアントは別の形（静止画など）が要るとき、それをもう一度包んで `?url=<その URL>&static=1` のように求める。
+テナントの `/proxy/` はこのプロキシへリダイレクトするので、そのまま取りに行くと自分自身を取ることになり、拒否される（403）。
+
+そこで、`?url=` が次のどれかを指しているときは、中の `url` を取り出し、各段の variant のフラグ（`emoji`・`avatar`・`preview`・`badge`・`static`・`ogp`）を合わせて、元画像を直接取る。
+
+- `CDN_NAME` のホスト（このプロキシ自身）。パスは問わない
+- `UNWRAP_PROXY_HOSTS` のホストの `/proxy/` の下。ホストはサブドメインにも当たる（`fd-sns.com` なら `pokeski.fd-sns.com` も）
+
+入れ子は `UNWRAP_MAX_DEPTH`（既定 5）段まで外す。超えたら 403（`L1=DENY/BAD_REQ`）。
+外した結果のキャッシュキーは、元画像を同じ variant で直接求めたときと同じになる（例：外側の `static=1` と内側の `avatar=1` で `avatar-static`）。
+
 ### fallback 画像
 
 `fallback` 指定時、オリジンエラー（404・タイムアウト等）の場合にダミー画像を200で返す。
@@ -647,6 +661,8 @@ Negative Cache (142 entries):
 | `RATELIMIT_RETRY_DEFAULT` | `60s` | 429 の保持時間の既定・上限（ルールの無いホスト）。フォークで追加。[429 の扱い](#429-の扱いフォークで追加) |
 | `RATELIMIT_RETRY_HOSTS` | — | ホストごとの 429 の保持時間（`misskey.io=60s,*.example.com=2m`）。フォークで追加 |
 | `RATELIMIT_HOST_BACKOFF` | `true` | 429 を返したホストに、窓の間はリクエストを送らない。フォークで追加 |
+| `UNWRAP_PROXY_HOSTS` | — | `/proxy/` がこのプロキシへリダイレクトする Misskey のホスト（カンマ区切り、サブドメインも対象）。`?url=` がそこを指していれば中の URL を直接取る。`CDN_NAME` のホストは常に対象。フォークで追加 |
+| `UNWRAP_MAX_DEPTH` | `5` | 上の入れ子を外す段数の上限。フォークで追加 |
 | `FETCH_USER_AGENT` | `nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)` | オリジンへの User-Agent。`{version}` はビルドの版に置き換える。フォークで追加 |
 | `DEBUG_KEY` | — | `?debug=<key>` デバッグモードの事前共有キー。未設定時は `?debug` パラメータは常に無効 |
 | `NMD_INSTANCE_ID` | — | `Nmd-Info` ヘッダの `instance` フィールドに付与するインスタンス識別子（未設定時は `unknown`） |

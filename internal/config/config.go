@@ -114,6 +114,10 @@ type SecurityConfig struct {
 	BlacklistDomains    []string
 	BlacklistIPs        []string
 	BlacklistFile       string
+	// UnwrapHosts are Misskey servers whose /proxy/ redirects to this proxy
+	// (UNWRAP_PROXY_HOSTS, fork addition); UnwrapMaxDepth limits nesting.
+	UnwrapHosts    []string
+	UnwrapMaxDepth int
 	CircuitBreaker      CircuitConfig
 	NegativeCache       NegCacheConfig
 	DebugKey            string
@@ -208,6 +212,10 @@ func Load() (*Config, error) {
 		cfg.Security.BlacklistIPs = splitComma(blacklistIPs)
 	}
 	cfg.Security.BlacklistFile = os.Getenv("ORIGIN_BLACKLIST_FILE")
+	if v := os.Getenv("UNWRAP_PROXY_HOSTS"); v != "" {
+		cfg.Security.UnwrapHosts = splitComma(v)
+	}
+	cfg.Security.UnwrapMaxDepth = getEnvInt("UNWRAP_MAX_DEPTH", 5)
 
 	cfg.Security.CircuitBreaker.Enabled = getEnvBool("CIRCUIT_BREAKER_ENABLED", true)
 	cfg.Security.CircuitBreaker.Threshold = getEnvInt("CIRCUIT_BREAKER_THRESHOLD", 5)

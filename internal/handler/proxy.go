@@ -29,6 +29,7 @@ import (
 	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/response"
 	"github.com/highemerly/media-delivery/internal/store"
+	"github.com/highemerly/media-delivery/internal/unwrap"
 	"github.com/highemerly/media-delivery/internal/variant"
 )
 
@@ -59,6 +60,8 @@ type Deps struct {
 	Converter   converter.Converter
 	Fallback    *fallback.Store
 	Blacklist   *blacklist.Blacklist
+	// Unwrap removes our own proxies from ?url= (fork addition); nil disables it.
+	Unwrap      *unwrap.Unwrapper
 	// Backoff holds hosts in a 429 window (fork addition); nil disables it.
 	Backoff     *ratelimit.HostBackoff
 	WG          *sync.WaitGroup
@@ -80,6 +83,24 @@ func NewProxyHandler(deps Deps) *ProxyHandler {
 }
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 0. Unwrap ?url= that points at our own proxies (fork addition): a
+	// tenant's /proxy/ or the shared proxy itself. The innermost URL is
+	// fetched directly with the variant flags of every level merged.
+	if h.deps.Unwrap != nil {
+		q, depth, err := h.deps.Unwrap.Unwrap(r.URL.Query())
+		if err != nil {
+			response.WriteError(w, http.StatusForbidden,
+				h.deps.Cfg.Cache.ControlDeny,
+				"L1=DENY/BAD_REQ",
+				"", "raw")
+			return
+		}
+		if depth > 0 {
+			r = r.Clone(r.Context())
+			r.URL.RawQuery = q.Encode()
+		}
+	}
+
 	// 1. Parse query parameters.
 	parsed := variant.ParseQuery(r, h.deps.Cfg.Security.DebugKey)
 	v := parsed.Variant

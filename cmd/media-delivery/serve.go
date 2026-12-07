@@ -24,6 +24,7 @@ import (
 	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/server"
 	"github.com/highemerly/media-delivery/internal/store"
+	"github.com/highemerly/media-delivery/internal/unwrap"
 )
 
 func newServeCmd() *cobra.Command {
@@ -121,6 +122,17 @@ func runServe(_ *cobra.Command, _ []string) error {
 	ctx, cancelBg := contextWithCancel()
 	defer cancelBg()
 
+	// The shared proxy's own name (CDN_NAME) and the tenants' /proxy/ are
+	// unwrapped instead of fetched (fork addition).
+	var unwrapper *unwrap.Unwrapper
+	if cfg.Server.CDNName != "" || len(cfg.Security.UnwrapHosts) > 0 {
+		var self []string
+		if cfg.Server.CDNName != "" {
+			self = []string{cfg.Server.CDNName}
+		}
+		unwrapper = unwrap.New(self, cfg.Security.UnwrapHosts, cfg.Security.UnwrapMaxDepth)
+	}
+
 	var backoff *ratelimit.HostBackoff
 	if cfg.RateLimit.HostBackoff {
 		backoff = ratelimit.NewHostBackoff()
@@ -136,6 +148,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 		Converter:   conv,
 		Fallback:    fb,
 		Blacklist:   bl,
+		Unwrap:      unwrapper,
 		Backoff:     backoff,
 		WG:          srv.WaitGroup(),
 		Cfg:         cfg,
