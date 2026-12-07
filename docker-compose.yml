@@ -29,6 +29,14 @@ services:
     volumes:
       - ./assets:/usr/share/nginx/html:ro
       - ./scripts/test/origin-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    # 18-rate-limit.sh（フォークで追加）: 429 の窓はホストごとなので、ホスト名を分けるための別名。
+    # .env.ci の RATELIMIT_RETRY_HOSTS=octet-origin=45s はサブドメインにも当たる
+    networks:
+      default:
+        aliases:
+          - ra5.octet-origin
+          - ra3600.octet-origin
+          - fb.octet-origin
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/test-image.png"]
       interval: 2s

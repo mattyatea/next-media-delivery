@@ -21,6 +21,7 @@ import (
 	"github.com/highemerly/media-delivery/internal/fetcher"
 	"github.com/highemerly/media-delivery/internal/handler"
 	"github.com/highemerly/media-delivery/internal/middleware"
+	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/server"
 	"github.com/highemerly/media-delivery/internal/store"
 )
@@ -120,6 +121,11 @@ func runServe(_ *cobra.Command, _ []string) error {
 	ctx, cancelBg := contextWithCancel()
 	defer cancelBg()
 
+	var backoff *ratelimit.HostBackoff
+	if cfg.RateLimit.HostBackoff {
+		backoff = ratelimit.NewHostBackoff()
+	}
+
 	deps := handler.Deps{
 		L1:          l1Cache,
 		L2:          l2Store,
@@ -130,6 +136,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 		Converter:   conv,
 		Fallback:    fb,
 		Blacklist:   bl,
+		Backoff:     backoff,
 		WG:          srv.WaitGroup(),
 		Cfg:         cfg,
 		ShutdownCtx: ctx,
@@ -170,6 +177,9 @@ func runServe(_ *cobra.Command, _ []string) error {
 		5*time.Minute,
 	).Run(ctx)
 	go runNegCacheGC(ctx, negCache)
+	if backoff != nil {
+		go runBackoffGC(ctx, backoff)
+	}
 	if cfg.Security.CircuitBreaker.Enabled {
 		go runCircuitBreakerGC(ctx, circuit)
 	}

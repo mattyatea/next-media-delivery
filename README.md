@@ -81,6 +81,8 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | Y (Negative/410) | - | N | - | L1 Negativeヒット（410） | `L1=HIT/NEGATIVE4XX` | 410 | `max-age=31536000, immutable` |
 | Y (Negative/4xx) | - | N | - | L1 Negativeヒット（4xx、410・429以外） | `L1=HIT/NEGATIVE4XX` | オリジンの値を引き継ぐ | `max-age=1800` |
 | Y (Negative/429) | - | N | - | L1 Negativeヒット（429、フォークで追加） | `L1=HIT/NEGATIVE4XX` | 429（`Retry-After` 付き） | `max-age=<エントリの残り時間>` |
+| N | N | N | - | （fallbackなし）ホストが 429 の窓の中（フォークで追加） | `L1=MISS, L2=MISS, L1=DENY/RATELIMIT` | 429（`Retry-After` 付き） | `max-age=<窓の残り時間>` |
+| N | N | N | - | （fallbackあり）ホストが 429 の窓の中（フォークで追加） | `L1=MISS, L2=MISS, L1=DENY/RATELIMIT, L1=FALLBACK` | 200 | `max-age=<窓の残り時間>` |
 | Y (Negative/5xx) | - | N | - | L1 Negativeヒット（5xx） | `L1=HIT/NEGATIVE5XX` | 502 | `max-age=120, must-revalidate` |
 | - | - | N | - | リクエストをブロック（IPブロック・スキームNG・CDN-Loop等） | `L1=DENY/BAD_REQ` | 403 (CDN-Loopのみ508) | `max-age=86400` |
 | - | - | N | - | ブラックリストによるリクエストブロック | `L1=DENY/BAD_DOMAIN` | 403 | `max-age=86400` |
@@ -106,7 +108,16 @@ L1=MISS, ORI, L1=FALLBACK
 - Negative Cache の保持時間（`NEGATIVE_CACHE_TTL_40X` は使わない）。2 回目以降は残り時間を max-age にする
 - `fallback` のダミー画像の `Cache-Control: max-age`
 
-429 は Circuit Breaker の失敗に数えない（429 でドメインごと遮断することはない）。
+さらに、ホストごとの窓を開く（`RATELIMIT_HOST_BACKOFF`、既定で有効）。
+あるホストが最初に 429 を返してから 429 の保持時間がたつまで、そのホストにはリクエストを 1 件も送らない。
+その間に L1・L2 に無い URL を求められたら、オリジンに送らずにすぐに 429（`fallback` があればダミー画像の 200）を返し、`max-age` と `Retry-After` は窓の残り時間にする。
+CDN のエッジとブラウザーは、窓が終わった時点で取り直す。
+L1・L2 にある URL はふつうに返す。
+窓は、すでに送っていたリクエストが窓の中で 429 を返しても延びない（最初の 429 から数える）。
+ホストは、要求された URL のホストと、リダイレクトの後で 429 を返したホストの両方を止める。
+窓は Pod ごとに持つ（Pod の間では共有しない）。
+
+429 は Circuit Breaker の失敗に数えない（Circuit Breaker の遮断とは別の仕組み）。
 
 429 の保持時間の決め方。
 
@@ -635,6 +646,7 @@ Negative Cache (142 entries):
 | `CIRCUIT_BREAKER_TIMEOUT` | `5m` | OPEN 継続時間 |
 | `RATELIMIT_RETRY_DEFAULT` | `60s` | 429 の保持時間の既定・上限（ルールの無いホスト）。フォークで追加。[429 の扱い](#429-の扱いフォークで追加) |
 | `RATELIMIT_RETRY_HOSTS` | — | ホストごとの 429 の保持時間（`misskey.io=60s,*.example.com=2m`）。フォークで追加 |
+| `RATELIMIT_HOST_BACKOFF` | `true` | 429 を返したホストに、窓の間はリクエストを送らない。フォークで追加 |
 | `FETCH_USER_AGENT` | `nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)` | オリジンへの User-Agent。`{version}` はビルドの版に置き換える。フォークで追加 |
 | `DEBUG_KEY` | — | `?debug=<key>` デバッグモードの事前共有キー。未設定時は `?debug` パラメータは常に無効 |
 | `NMD_INSTANCE_ID` | — | `Nmd-Info` ヘッダの `instance` フィールドに付与するインスタンス識別子（未設定時は `unknown`） |

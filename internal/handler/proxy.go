@@ -59,6 +59,8 @@ type Deps struct {
 	Converter   converter.Converter
 	Fallback    *fallback.Store
 	Blacklist   *blacklist.Blacklist
+	// Backoff holds hosts in a 429 window (fork addition); nil disables it.
+	Backoff     *ratelimit.HostBackoff
 	WG          *sync.WaitGroup
 	Cfg         *config.Config
 	// ShutdownCtx is cancelled when the server begins graceful shutdown.
@@ -249,6 +251,34 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 9.5. Host-wide 429 window (fork addition). A host that answered 429 is
+	// not asked again until its window ends; cache misses for it are answered
+	// at once, and the edge re-asks when the window ends (max-age = time left).
+	// Skipped for debug requests.
+	if !debug && h.deps.Backoff != nil {
+		if remaining := h.deps.Backoff.Remaining(domain); remaining > 0 {
+			xc := xcachePrefix + ", L1=DENY/RATELIMIT"
+			cc := ratelimit.MaxAge(remaining)
+			if wantFallback && h.deps.Fallback != nil {
+				img := h.deps.Fallback.Get(v)
+				response.Write(w, response.Params{
+					StatusCode:   http.StatusOK,
+					CacheControl: cc,
+					ContentType:  img.ContentType,
+					Body:         img.Data,
+					XCache:       xc + ", L1=FALLBACK",
+					CacheKey:     key,
+					LastModified: time.Now(),
+					Variant:      vkey,
+				})
+				return
+			}
+			setRetryAfter(w, http.StatusTooManyRequests, remaining)
+			response.WriteError(w, http.StatusTooManyRequests, cc, xc, key, vkey)
+			return
+		}
+	}
+
 	// 10. Origin fetch.
 	// debug=true bypasses singleflight to ensure a fresh request every time.
 	var sfVal *sfResult
@@ -374,6 +404,11 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		// breaker. See internal/ratelimit.
 		ttl := h.deps.Cfg.RateLimit.Policy().TTL(result.RetryAfter, result.HasRetryAfter, result.FinalHost, domain)
 		h.addNegativeCacheTTL(ctx, key, result.StatusCode, ttl)
+		// Open the host-wide window (both the requested host and the one
+		// that answered after redirects). It is not extended if already open.
+		h.deps.Backoff.Block(ttl, domain, result.FinalHost)
+		slog.Info("origin rate limited", "url", rawURL, "host", domain, "final_host", result.FinalHost,
+			"retry_after", result.RetryAfter, "has_retry_after", result.HasRetryAfter, "ttl", ttl)
 		return &sfResult{fetchDur: fetchDur, originErr: &originError{statusCode: result.StatusCode, retry: ttl}}, nil
 	}
 	if result.StatusCode < 200 || result.StatusCode >= 300 {

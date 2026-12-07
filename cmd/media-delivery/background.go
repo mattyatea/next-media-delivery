@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/store"
 )
 
@@ -51,6 +52,20 @@ func runCircuitBreakerGC(ctx context.Context, cb store.CircuitBreaker) {
 			if removed > 0 {
 				slog.Info("circuit breaker gc", "removed", removed)
 			}
+		}
+	}
+}
+
+// runBackoffGC drops ended 429 windows (fork addition).
+func runBackoffGC(ctx context.Context, b *ratelimit.HostBackoff) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.GC()
 		}
 	}
 }

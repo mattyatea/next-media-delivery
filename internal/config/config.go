@@ -81,6 +81,9 @@ type FetchConfig struct {
 type RateLimitConfig struct {
 	Default time.Duration
 	Rules   []ratelimit.Rule
+	// HostBackoff stops all requests to a host from its first 429 until the
+	// window ends (RATELIMIT_HOST_BACKOFF, default true).
+	HostBackoff bool
 }
 
 // Policy returns the ratelimit.Policy for this configuration.
@@ -176,6 +179,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("RATELIMIT_RETRY_HOSTS: %w", err)
 	}
 	cfg.RateLimit.Rules = rules
+	cfg.RateLimit.HostBackoff = getEnvBool("RATELIMIT_HOST_BACKOFF", true)
 
 	cfg.Convert.Concurrency = getEnvInt("CONVERT_CONCURRENCY", runtime.NumCPU())
 	cfg.Convert.WebPQuality = getEnvInt("CONVERT_WEBP_QUALITY", 80)

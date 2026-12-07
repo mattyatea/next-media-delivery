@@ -4,7 +4,9 @@ package handler
 // Cache-Control of fallback images and open-circuit responses.
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -59,6 +61,7 @@ type forkHandler struct {
 	h       *ProxyHandler
 	neg     *store.MemoryNegativeCache
 	circuit *store.MemoryCircuitBreaker
+	cache   *l1.Cache
 }
 
 func newForkHandler(t *testing.T, f fetcher.Fetcher, hosts string) forkHandler {
@@ -81,19 +84,24 @@ func newForkHandler(t *testing.T, f fetcher.Fetcher, hosts string) forkHandler {
 
 	neg := store.NewMemoryNegativeCache()
 	circuit := store.NewMemoryCircuitBreaker(1, 90*time.Second)
+	cache := l1.New(t.TempDir())
+	wg := &sync.WaitGroup{}
+	// Runs before TempDir's cleanup (LIFO): wait for async L1 writes.
+	t.Cleanup(wg.Wait)
 	h := NewProxyHandler(Deps{
-		L1:          l1.New(t.TempDir()),
+		L1:          cache,
 		L2:          l2.NewNoopStore(),
 		Tracker:     store.NewMemoryTracker(),
 		NegCache:    neg,
 		Circuit:     circuit,
 		Fetcher:     f,
 		Fallback:    fallback.New("", "", "", ""),
-		WG:          &sync.WaitGroup{},
+		Backoff:     ratelimit.NewHostBackoff(),
+		WG:          wg,
 		Cfg:         cfg,
 		ShutdownCtx: context.Background(),
 	})
-	return forkHandler{h: h, neg: neg, circuit: circuit}
+	return forkHandler{h: h, neg: neg, circuit: circuit, cache: cache}
 }
 
 func (fh forkHandler) get(origin string, flags ...string) *httptest.ResponseRecorder {
@@ -282,5 +290,103 @@ func TestOpenCircuitMaxAge(t *testing.T) {
 	}
 	if n := maxAgeOf(t, rec.Header().Get("Cache-Control")); n < 85 || n > 90 {
 		t.Errorf("fallback max-age = %d, want about 90", n)
+	}
+}
+
+// pathFetcher answers by URL path: "/429" → 429, anything else → a PNG.
+type pathFetcher struct {
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (f *pathFetcher) Fetch(_ context.Context, rawURL string) (*fetcher.Result, error) {
+	u, _ := url.Parse(rawURL)
+	f.mu.Lock()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[u.Host+u.Path]++
+	f.mu.Unlock()
+	if u.Path == "/429" {
+		return &fetcher.Result{StatusCode: http.StatusTooManyRequests, FinalHost: u.Hostname()}, nil
+	}
+	body := []byte("\x89PNG\r\n\x1a\nfake")
+	return &fetcher.Result{
+		Body:        io.NopCloser(bytes.NewReader(body)),
+		ContentType: "image/png",
+		Size:        int64(len(body)),
+		StatusCode:  http.StatusOK,
+		FinalHost:   u.Hostname(),
+	}, nil
+}
+
+func (f *pathFetcher) count(hostPath string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[hostPath]
+}
+
+// After the first 429 of a host, no request is sent to that host until the
+// window ends: other URLs of the host get 429 (or the fallback image) at once,
+// with max-age = time left. Cached URLs and other hosts are not affected.
+func TestHostBackoffWindow(t *testing.T) {
+	f := &pathFetcher{}
+	fh := newForkHandler(t, f, "misskey.io=60s")
+
+	// Cache one URL of the host before it starts answering 429 (raw: stored as-is).
+	if rec := fh.get("https://misskey.io/cached.png"); rec.Code != http.StatusOK {
+		t.Fatalf("warm-up: status = %d", rec.Code)
+	}
+	fh.h.deps.WG.Wait()
+
+	if rec := fh.get("https://misskey.io/429"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("first 429: status = %d", rec.Code)
+	}
+
+	// Another URL of the same host: not sent.
+	rec := fh.get("https://misskey.io/other.png", "avatar=1")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("other URL: status = %d, want 429", rec.Code)
+	}
+	if nc := rec.Header().Get("Nmd-Cache"); nc != "L1=MISS, L1=DENY/RATELIMIT" {
+		t.Errorf("other URL: Nmd-Cache = %q", nc)
+	}
+	if n := maxAgeOf(t, rec.Header().Get("Cache-Control")); n < 55 || n > 60 {
+		t.Errorf("other URL: max-age = %d, want about 60", n)
+	}
+	if ra, _ := strconv.Atoi(rec.Header().Get("Retry-After")); ra < 55 || ra > 60 {
+		t.Errorf("other URL: Retry-After = %q", rec.Header().Get("Retry-After"))
+	}
+	if c := f.count("misskey.io/other.png"); c != 0 {
+		t.Errorf("other URL was fetched %d times during the window", c)
+	}
+
+	// With ?fallback: the dummy image for the same time.
+	rec = fh.get("https://misskey.io/other2.png", "emoji=1", "fallback=1")
+	if rec.Code != http.StatusOK || rec.Header().Get("Nmd-Cache") != "L1=MISS, L1=DENY/RATELIMIT, L1=FALLBACK" {
+		t.Fatalf("fallback: status = %d, Nmd-Cache = %q", rec.Code, rec.Header().Get("Nmd-Cache"))
+	}
+	if n := maxAgeOf(t, rec.Header().Get("Cache-Control")); n < 55 || n > 60 {
+		t.Errorf("fallback: max-age = %d, want about 60", n)
+	}
+
+	// The cached URL is still served from L1.
+	rec = fh.get("https://misskey.io/cached.png")
+	if rec.Code != http.StatusOK || rec.Header().Get("Nmd-Cache") != "L1=HIT" {
+		t.Errorf("cached URL: status = %d, Nmd-Cache = %q, want 200 L1=HIT", rec.Code, rec.Header().Get("Nmd-Cache"))
+	}
+
+	// Another host is not affected.
+	if rec := fh.get("https://other.example/a.png"); rec.Code != http.StatusOK {
+		t.Errorf("other host: status = %d, want 200", rec.Code)
+	}
+
+	// When the window ends, requests go out again.
+	fh.h.deps.Backoff = ratelimit.NewHostBackoff()
+	if rec := fh.get("https://misskey.io/other.png"); rec.Code != http.StatusOK {
+		t.Errorf("after the window: status = %d, want 200", rec.Code)
+	}
+	if c := f.count("misskey.io/other.png"); c != 1 {
+		t.Errorf("after the window: fetched %d times, want 1", c)
 	}
 }
