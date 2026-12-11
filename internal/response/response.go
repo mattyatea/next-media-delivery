@@ -118,6 +118,74 @@ func Write(w http.ResponseWriter, p Params) {
 	}
 }
 
+// StreamParams describes a streamed video / audio response (fork addition).
+// Unlike Params, the body is not in memory: WriteStreamHeaders only writes the
+// status line and headers, and the caller copies the body.
+type StreamParams struct {
+	StatusCode   int
+	CacheControl string
+	ContentType  string
+	// ContentLength is the length of this response's body; -1 if unknown.
+	ContentLength int64
+	// The following are copied from the origin response when non-empty.
+	ContentRange    string
+	AcceptRanges    string
+	ETag            string // the origin's value as it is (strong or weak, quoted)
+	LastModified    string
+	ContentEncoding string
+	XCache          string
+	CacheKey        string
+	FetchDur        time.Duration
+	OriginalURL     string
+	Debug           bool
+	Variant         string
+}
+
+// WriteStreamHeaders sets the fixed headers plus the few origin headers a
+// media player needs to seek (Content-Range, Accept-Ranges, ETag,
+// Last-Modified) and writes the status line. Streamed responses are never
+// cached by the proxy, so Nmd-Cache-Key always has c=n.
+func WriteStreamHeaders(w http.ResponseWriter, p StreamParams) {
+	h := w.Header()
+	for _, name := range headersToStrip {
+		h.Del(name)
+	}
+	h.Set(headerACAllowOrigin, "*")
+	h.Set(headerCSP, cspValue)
+	h.Set(headerTimingAllowOrigin, "*")
+	if p.Debug {
+		h.Set(headerCacheControl, "no-store")
+	} else {
+		h.Set(headerCacheControl, p.CacheControl)
+	}
+	h.Set(headerXCache, p.XCache)
+	h.Set(headerXCacheKey, nmdCacheKey(p.CacheKey, p.Variant, false))
+	h.Set(headerNmdInfo, nmdInfo())
+	h.Set(headerServerTiming, serverTiming(p.FetchDur, 0))
+
+	if p.ContentType != "" {
+		h.Set(headerContentType, p.ContentType)
+	}
+	if p.ContentLength >= 0 {
+		h.Set("Content-Length", strconv.FormatInt(p.ContentLength, 10))
+	}
+	for name, v := range map[string]string{
+		"Content-Range":    p.ContentRange,
+		"Accept-Ranges":    p.AcceptRanges,
+		headerETag:         p.ETag,
+		headerLastModified: p.LastModified,
+		"Content-Encoding": p.ContentEncoding,
+	} {
+		if v != "" {
+			h.Set(name, v)
+		}
+	}
+	if p.OriginalURL != "" {
+		h.Set(headerContentDisp, contentDisposition(p.OriginalURL, p.ContentType))
+	}
+	w.WriteHeader(p.StatusCode)
+}
+
 // WriteNotModified writes a 304 Not Modified response.
 // Per RFC 7232 the body must be empty; only cache/diagnostic headers are set.
 func WriteNotModified(w http.ResponseWriter, p Params) {

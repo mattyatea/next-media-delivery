@@ -146,6 +146,12 @@ func runServe(_ *cobra.Command, _ []string) error {
 	ctx, cancelBg := contextWithCancel()
 	defer cancelBg()
 
+	// Streamed videos end as soon as shutdown starts (fork addition): they
+	// can last longer than the shutdown window.
+	streamCtx, cancelStreams := contextWithCancel()
+	defer cancelStreams()
+	srv.OnShutdown(cancelStreams)
+
 	var backoff *ratelimit.HostBackoff
 	if cfg.RateLimit.HostBackoff {
 		backoff = ratelimit.NewHostBackoff()
@@ -165,6 +171,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 		Backoff:     backoff,
 		WG:          srv.WaitGroup(),
 		Cfg:         cfg,
+		StreamCtx:   streamCtx,
 		ShutdownCtx: ctx,
 	}
 

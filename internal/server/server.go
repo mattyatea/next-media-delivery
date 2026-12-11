@@ -82,6 +82,13 @@ func (s *Server) SetHandlers(proxyMux, adminMux http.Handler) {
 	s.admin.Handler = adminMux
 }
 
+// OnShutdown registers f to run when the proxy server starts shutting down,
+// before it waits for active requests (http.Server.RegisterOnShutdown; fork
+// addition, used to end streamed videos).
+func (s *Server) OnShutdown(f func()) {
+	s.proxy.RegisterOnShutdown(f)
+}
+
 // WaitGroup returns the shared WaitGroup for async goroutine tracking.
 func (s *Server) WaitGroup() *sync.WaitGroup {
 	return &s.wg

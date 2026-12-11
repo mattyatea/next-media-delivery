@@ -17,13 +17,14 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 | `emoji=1` / `avatar=1` の縮小の基準 | 四角い枠（128×128 / 320×320）に収めるので、横長の画像は幅も縮む（4000×800 → 128×25） | 高さだけを 128px / 320px にそろえ、幅はアスペクト比に従う（Misskey の media-proxy・media-proxy-rs と同じ。4000×800 → 640×128）。拡大はしない | `internal/converter/converter.go` |
 | `static=1` の上限 | 原寸のまま WebP 化する | 長辺 2048px に収める（`max_pixels: 2048` だった media-proxy-rs と同じ）。`thumbnailUrl` として約 740 CSS px の枠に出すので、原寸だと数 MiB のサムネイルになり、タイムラインが遅れて blurhash の仮画像が長く残る | `internal/converter/converter.go` |
 | L2 | S3 の口と NoopStore だけ（S3 は未実装） | 共有ファイルシステム（NFS）の L2（`L2_BACKEND=fs`）。一時ファイル → rename、読んだら更新時刻を新しくし、TTL と合計の上限で掃除（ロックファイルで 1 Pod だけ）。読み書きに時間の上限と同時数の上限を付け、NFS が止まってもリクエストを止めない | `internal/cache/l2/fs.go`・`internal/config/config.go`・`cmd/media-delivery/serve.go` |
+| variant なしの動画・音声 | 本文を全部メモリに読んでから返す（`MAX_FILE_SIZE` を超えれば 413、Range なし） | video/* ・ audio/* はメモリにためずにストリームで返す。`Range`・`If-Range` をオリジンへ送り、200 / 206 と `Content-Range` などを返す。L1・L2・singleflight は使わない。上限は `STREAM_MAX_FILE_SIZE`（既定 4GiB、`0` で止める） | `internal/handler/stream.go`・`internal/fetcher/stream.go`・`internal/middleware/timeout.go`（`Untimed`）・`internal/response/response.go`（`WriteStreamHeaders`） |
 | 5xx・ネットワークエラーのときの fallback の Cache-Control | `CACHE_CONTROL_FAILOVER`（既定 1 日） | `CACHE_CONTROL_5XXERROR`（一時的な失敗でダミー画像を長く残さない） | `internal/handler/proxy.go` |
 | Circuit Breaker で遮断したときの応答 | 503、`max-age=1800` 固定。fallback は返さない | 503、max-age と `Retry-After` は OPEN の残り時間。`fallback` があればダミー画像（同じ max-age） | `internal/handler/proxy.go`・`internal/store/circuit.go` |
 | オリジンの 2xx 以外の本文 | 4xx・5xx の本文も読む | 読まずに閉じる（使わないため） | `internal/fetcher/fetcher.go` |
 | リリースのワークフロー | タグで本家のマニフェストのリポジトリへ版上げの PR を出す（`create-k8s-pr`） | そのジョブを外した。e2e は ghcr にログインしてから pull する（イメージが非公開でも動くように） | `.github/workflows/docker-build.yml`・`e2e.yml` |
 | 版の付け方 | `vX.Y.Z`（tag-release で patch / minor / major を選ぶ） | `v<本家の版>-nanasphere.<連番>`（例 `v0.1.13-nanasphere.1`） | `.github/workflows/tag-release.yml` |
 
-テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/passthrough_test.go`・`internal/handler/l2fs_test.go`・`internal/cache/l2/fs_test.go`（止まった NFS を模したテストを含む）・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）・`internal/fetcher/proxyredirect_test.go`（自分たちのプロキシへのリダイレクト）・`internal/handler/proxyredirect_test.go`（リダイレクトの展開とループの上限）・`internal/converter/size_test.go`（`emoji` / `avatar` の高さ基準の縮小と、拡大しないこと）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
+テストは `internal/ratelimit/ratelimit_test.go`・`internal/ratelimit/backoff_test.go`・`internal/unwrap/unwrap_test.go`・`internal/handler/unwrap_test.go`・`internal/handler/passthrough_test.go`・`internal/handler/l2fs_test.go`・`internal/cache/l2/fs_test.go`（止まった NFS を模したテストを含む）・`internal/handler/ratelimit_test.go`・`internal/fetcher/fork_test.go`（User-Agent・Retry-After・リダイレクト先の SSRF）・`internal/fetcher/proxyredirect_test.go`（自分たちのプロキシへのリダイレクト）・`internal/handler/proxyredirect_test.go`（リダイレクトの展開とループの上限）・`internal/converter/size_test.go`（`emoji` / `avatar` の高さ基準の縮小と、拡大しないこと）・`internal/handler/stream_test.go`・`internal/fetcher/stream_test.go`・`internal/middleware/timeout_test.go`（動画・音声のストリーム）と、インテグレーションテストの `scripts/test/18-rate-limit.sh`・`19-unwrap.sh`・`20-stream.sh`（`assets/test-video.mp4` と、`docker-compose.yml` の octet-origin の別名 `stream.octet-origin` を足した）（`.env.ci` と `scripts/test/origin-nginx.conf` に 429 を返す口を、`docker-compose.yml` の octet-origin にホスト名の別名を足した）。
 `scripts/test/06-origin-headers.sh` は User-Agent の期待値を変えた。
 
 ## リリース
@@ -48,7 +49,8 @@ git merge upstream/main          # rebase ではなく merge（フォークの�
 
 - `internal/handler/proxy.go`：フォークの変更は、先頭の入れ子を外す処理（0.）・Negative Cache のヒット・Circuit Breaker の遮断・オリジンへ送る直前の 429 の窓（9.5）・`originFetch` の 2xx 以外・`handleOriginError` の fallback・末尾の `originErrorCacheControl`・`fallbackCacheControl`・`setRetryAfter` に集まっている。
   本家がエラーの扱いを変えたら、429 の分岐（`http.StatusTooManyRequests`）が先に来ることと、fallback の Cache-Control が `fallbackCacheControl` を通ることを保つ。
-- `internal/fetcher/fetcher.go`：User-Agent（`DefaultUserAgent`・`UserAgent`）と、2xx 以外で `Result` に `RetryAfter`・`FinalHost` を入れるところ。
+- `internal/fetcher/fetcher.go`：User-Agent（`DefaultUserAgent`・`UserAgent`）と、2xx 以外で `Result` に `RetryAfter`・`FinalHost` を入れるところ。ストリームのための `streamClient`・`setRequestHeaders`・`Fetch` の中の media probe（`WithMediaProbe`）。
+- `internal/handler/proxy.go` のストリーム：9.7 の Range の分岐、`streamMediaError` の分岐、`originFetch` の media probe。エラーの扱いは `fetchError`・`originStatusError` にまとめてあり、`serveStream` も使う。
 - `README.md`：仕様表の 429・fallback・Circuit Breaker の行、環境変数の表の `RATELIMIT_*`・`FETCH_USER_AGENT`。
 - `.github/workflows/docker-build.yml`・`tag-release.yml`・`e2e.yml`：本家がワークフローを変えたら、`create-k8s-pr` を外したままにし、版の付け方を上のとおりに保つ。
 - `scripts/test/06-origin-headers.sh`：User-Agent の期待値。

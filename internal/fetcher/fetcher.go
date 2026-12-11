@@ -3,6 +3,7 @@
 package fetcher
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -95,9 +96,14 @@ type Config struct {
 // HTTPFetcher is a production Fetcher with redirect limit and SSRF guard.
 type HTTPFetcher struct {
 	client      *http.Client
-	maxFileSize int64
-	cdnName     string
-	userAgent   string
+	// streamClient is client without the whole-response Timeout, for Open
+	// (fork addition). It shares the transport (SSRF guard, connection pool)
+	// and the redirect rules.
+	streamClient *http.Client
+	timeout      time.Duration
+	maxFileSize  int64
+	cdnName      string
+	userAgent    string
 }
 
 func New(cfg Config) *HTTPFetcher {
@@ -129,8 +135,16 @@ func New(cfg Config) *HTTPFetcher {
 			return nil
 		},
 	}
+	streamClient := &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}
 	ua := UserAgent(cfg.UserAgent, cfg.Version)
-	return &HTTPFetcher{client: client, maxFileSize: cfg.MaxFileSize, cdnName: cfg.CDNName, userAgent: ua}
+	return &HTTPFetcher{
+		client:       client,
+		streamClient: streamClient,
+		timeout:      cfg.Timeout,
+		maxFileSize:  cfg.MaxFileSize,
+		cdnName:      cfg.CDNName,
+		userAgent:    ua,
+	}
 }
 
 // UserAgent builds the outbound User-Agent from a template ("" means
@@ -151,17 +165,7 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 
-	req.Header.Set("User-Agent", f.userAgent)
-	req.Header.Set("Accept", "image/*, video/*, audio/*, */*;q=0.8")
-	if f.cdnName != "" {
-		cdnInfo := f.cdnName + "; v=1.0"
-		existing := req.Header.Get("CDN-Loop")
-		if existing == "" {
-			req.Header.Set("CDN-Loop", cdnInfo)
-		} else {
-			req.Header.Set("CDN-Loop", existing+", "+cdnInfo)
-		}
-	}
+	f.setRequestHeaders(req)
 
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -181,8 +185,20 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 		return &Result{StatusCode: resp.StatusCode, RetryAfter: ra, HasRetryAfter: hasRA, FinalHost: finalHost}, nil
 	}
 
+	// Video / audio that the handler will stream (fork addition): stop at
+	// the headers, before anything of the body is buffered.
+	var src io.Reader = resp.Body
+	if mediaProbe(ctx) {
+		br := bufio.NewReaderSize(resp.Body, sniffLen)
+		if ct := SniffStreamableMedia(resp.Header.Get("Content-Type"), br); ct != "" {
+			resp.Body.Close()
+			return nil, &StreamMediaError{ContentType: ct}
+		}
+		src = br
+	}
+
 	// Limit body size and detect oversize responses.
-	limited := io.LimitReader(resp.Body, f.maxFileSize+1)
+	limited := io.LimitReader(src, f.maxFileSize+1)
 	body, err := io.ReadAll(limited)
 	resp.Body.Close()
 	if err != nil {
@@ -199,6 +215,21 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 		StatusCode:  resp.StatusCode,
 		FinalHost:   finalHost,
 	}, nil
+}
+
+// setRequestHeaders sets the outbound User-Agent, Accept and CDN-Loop.
+func (f *HTTPFetcher) setRequestHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", f.userAgent)
+	req.Header.Set("Accept", "image/*, video/*, audio/*, */*;q=0.8")
+	if f.cdnName != "" {
+		cdnInfo := f.cdnName + "; v=1.0"
+		existing := req.Header.Get("CDN-Loop")
+		if existing == "" {
+			req.Header.Set("CDN-Loop", cdnInfo)
+		} else {
+			req.Header.Set("CDN-Loop", existing+", "+cdnInfo)
+		}
+	}
 }
 
 type bytesReader struct{ data []byte; pos int }
