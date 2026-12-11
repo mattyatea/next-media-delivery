@@ -498,6 +498,8 @@ func TestStreamClientCancel(t *testing.T) {
 	e := newStreamEnv(t, 4<<30)
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, e.url("/slow.mp4"), nil)
+	// With a Range there is no probe request, so slowDone is the stream's own.
+	req.Header.Set("Range", "bytes=0-")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -549,6 +551,9 @@ func TestStreamOriginErrors(t *testing.T) {
 	}
 	wantHeader(t, resp, "Content-Range", fmt.Sprintf("bytes */%d", videoSize))
 	wantHeader(t, resp, "Cache-Control", "no-store")
+	if st := resp.Header.Get("Server-Timing"); strings.HasPrefix(st, "nmdFetch;dur=0,") {
+		t.Errorf("416: Server-Timing = %q, want the fetch time", st)
+	}
 	resp = e.do(http.MethodHead, e.url("/video.mp4"))
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("after a 416 the file still plays: status = %d", resp.StatusCode)
@@ -636,7 +641,8 @@ func TestStreamStallCountsAsFailure(t *testing.T) {
 // origin transfer stops.
 func TestStreamEndsOnShutdown(t *testing.T) {
 	e := newStreamEnv(t, 4<<30)
-	resp := e.do(http.MethodGet, e.url("/slow.mp4"))
+	// With a Range there is no probe request, so slowDone is the stream's own.
+	resp := e.do(http.MethodGet, e.url("/slow.mp4"), "Range", "bytes=0-")
 	if _, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
 		t.Fatal(err)
 	}

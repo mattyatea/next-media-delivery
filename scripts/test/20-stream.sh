@@ -41,6 +41,7 @@ test_full_get() {
   assert_eq          "L1=MISS, ORI=200, STREAM"     "$nc"          "Nmd-Cache"      || ok=1
   assert_eq          "max-age=31536000, immutable"  "$cc"          "Cache-Control"  || ok=1
   assert_match       "^[0-9a-f]{64}, v=raw, c=n$"   "$ck"          "Nmd-Cache-Key"  || ok=1
+  assert_server_timing_fetch_positive "$(extract_header "server-timing" "$RESP_HEADERS")" "Server-Timing" || ok=1
   if cmp -s "$tmp" "$VIDEO_FILE"; then
     echo "  [OK] body matches the file"
   else
@@ -66,6 +67,8 @@ test_range() {
   assert_eq          "bytes 100000-100999/${VIDEO_SIZE}"  "$cr"          "Content-Range"  || ok=1
   assert_eq          "1000"                               "$cl"          "Content-Length" || ok=1
   assert_eq          "L1=MISS, ORI=206, STREAM"           "$nc"          "Nmd-Cache"      || ok=1
+  assert_eq          "max-age=31536000, immutable"        "$(extract_header "cache-control" "$RESP_HEADERS")" "Cache-Control" || ok=1
+  assert_server_timing_fetch_positive "$(extract_header "server-timing" "$RESP_HEADERS")" "Server-Timing" || ok=1
   if cmp -s "$tmp" "$want"; then
     echo "  [OK] range body matches the file"
   else
@@ -112,6 +115,7 @@ test_unsatisfiable_range() {
   cc=$(extract_header "cache-control" "$RESP_HEADERS")
   assert_http_status "416"      "$RESP_STATUS" "HTTP status"   || ok=1
   assert_eq          "no-store" "$cc"          "Cache-Control" || ok=1
+  assert_eq          "L1=MISS, ORI=416" "$(extract_header "nmd-cache" "$RESP_HEADERS")" "Nmd-Cache" || ok=1
 
   get_response "$url"
   assert_http_status "200" "$RESP_STATUS" "HTTP status (after the 416)" || ok=1

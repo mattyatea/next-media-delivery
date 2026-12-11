@@ -121,7 +121,15 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 		if cr := s.Header.Get("Content-Range"); cr != "" {
 			w.Header().Set("Content-Range", cr)
 		}
-		response.WriteError(w, http.StatusRequestedRangeNotSatisfiable, "no-store", xcachePrefix+", ORI=416", key, vkey)
+		response.Write(w, response.Params{
+			StatusCode:   http.StatusRequestedRangeNotSatisfiable,
+			CacheControl: "no-store",
+			XCache:       xcachePrefix + ", ORI=416",
+			CacheKey:     key,
+			FetchDur:     fetchDur,
+			LastModified: time.Now(),
+			Variant:      vkey,
+		})
 		return true
 	}
 	if s.StatusCode < 200 || s.StatusCode >= 300 {

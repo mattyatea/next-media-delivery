@@ -78,7 +78,7 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | N | N | Y | - | オリジン応答が MAX_FILE_SIZE 超過 | `L1=MISS, L2=MISS, ORI=200` | 413 | `max-age=86400` |
 | N | N | Y | 200 / 206 | variant なしの video/* ・ audio/* をストリーム（フォークで追加。[動画・音声のストリーム](#動画音声のストリームフォークで追加)） | `L1=MISS, L2=MISS, ORI=200, STREAM`（206 のときは `ORI=206`） | オリジンの値（200 / 206） | `max-age=31536000, immutable` |
 | N | N | Y | 416 | ストリームで Range がファイルの範囲外（フォークで追加） | `L1=MISS, L2=MISS, ORI=416` | 416 | `no-store` |
-| N | N | Y | - | ストリームでファイルが STREAM_MAX_FILE_SIZE 超過（フォークで追加） | `L1=MISS, L2=MISS, ORI=200` | 413 | `max-age=86400` |
+| N | N | Y | - | ストリームでファイルの大きさ（ヘッダで分かるとき）が STREAM_MAX_FILE_SIZE 超過（フォークで追加。大きさが分からないときは、超えた時点で接続を切る） | `L1=MISS, L2=MISS, ORI=200` | 413 | `CACHE_CONTROL_4XXERROR` |
 | N | N | Y | timeout | （fallbackなし）タイムアウト・ネットワークエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | 5xx | （fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | timeout | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT, L1=FALLBACK`| 200 | `max-age=120, must-revalidate`（フォークで変更。`CACHE_CONTROL_5XXERROR`） |
