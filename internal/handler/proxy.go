@@ -66,6 +66,10 @@ type Deps struct {
 	Backoff     *ratelimit.HostBackoff
 	WG          *sync.WaitGroup
 	Cfg         *config.Config
+	// StreamCtx is cancelled when the proxy server starts shutting down
+	// (fork addition), before it waits for active requests, so streamed
+	// videos end instead of holding the shutdown. nil means ShutdownCtx.
+	StreamCtx context.Context
 	// ShutdownCtx is cancelled when the server begins graceful shutdown.
 	// Async goroutines (L2 writes, tracker updates) use it so they are
 	// interrupted cleanly instead of running against context.Background().
@@ -442,7 +446,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 	if err != nil {
 		var sm *fetcher.StreamMediaError
 		if errors.As(err, &sm) {
-			h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
+			// Success or failure is recorded by serveStream, after the body.
 			return &sfResult{fetchDur: fetchDur, skipCache: true, originErr: &streamMediaError{contentType: sm.ContentType}}, nil
 		}
 		return &sfResult{fetchDur: fetchDur, originErr: h.fetchError(ctx, domain, err)}, nil
@@ -908,6 +912,11 @@ func isTimeoutError(err error) bool {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		return urlErr.Timeout()
+	}
+	// The streaming fetcher's own deadlines (fork addition).
+	var te interface{ Timeout() bool }
+	if errors.As(err, &te) {
+		return te.Timeout()
 	}
 	return false
 }

@@ -119,6 +119,8 @@ type streamEnv struct {
 	neg     store.NegativeCache
 	circuit *store.MemoryCircuitBreaker
 	cfg     *config.Config
+	// stopStreams cancels Deps.StreamCtx (the start of a shutdown).
+	stopStreams context.CancelFunc
 
 	mu        sync.Mutex
 	ranges    map[string][]string // path -> Range headers seen
@@ -192,6 +194,16 @@ func newStreamEnv(t *testing.T, streamMax int64) *streamEnv {
 					return
 				}
 			}
+		case "/stall.mp4":
+			// Headers and a little body, then nothing for longer than FETCH_TIMEOUT.
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Length", strconv.Itoa(1<<20))
+			w.Write(make([]byte, 64<<10)) //nolint:errcheck
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
 		case "/image.png":
 			w.Header().Set("Content-Type", "image/png")
 			w.Write(e.pngBytes) //nolint:errcheck
@@ -216,11 +228,12 @@ func newStreamEnv(t *testing.T, streamMax int64) *streamEnv {
 	cfg.Security.NegativeCache.TTL5XX = time.Minute
 	cfg.RateLimit.Default = time.Minute
 	cfg.Fetch.MaxFileSize = 1 << 20
+	cfg.Fetch.Timeout = 2 * time.Second
 	cfg.Fetch.StreamMaxFileSize = streamMax
 	e.cfg = cfg
 
 	f := fetcher.New(fetcher.Config{
-		Timeout:             2 * time.Second,
+		Timeout:             cfg.Fetch.Timeout,
 		MaxRedirects:        3,
 		MaxFileSize:         cfg.Fetch.MaxFileSize,
 		AllowedPrivateCIDRs: []string{"127.0.0.1/32"},
@@ -232,6 +245,9 @@ func newStreamEnv(t *testing.T, streamMax int64) *streamEnv {
 	e.circuit = store.NewMemoryCircuitBreaker(1, time.Minute)
 	wg := &sync.WaitGroup{}
 	t.Cleanup(wg.Wait)
+	streamCtx, stopStreams := context.WithCancel(context.Background())
+	t.Cleanup(stopStreams)
+	e.stopStreams = stopStreams
 	h := NewProxyHandler(Deps{
 		L1:          e.cache,
 		L2:          l2.NewNoopStore(),
@@ -242,6 +258,7 @@ func newStreamEnv(t *testing.T, streamMax int64) *streamEnv {
 		Converter:   converter.New(converter.Config{Concurrency: 1, WebPQuality: 80, MaxPixels: 1 << 24}),
 		WG:          wg,
 		Cfg:         cfg,
+		StreamCtx:   streamCtx,
 		ShutdownCtx: context.Background(),
 	})
 	var chain http.Handler = h
@@ -585,6 +602,80 @@ func TestStreamLeavesImagePathAlone(t *testing.T) {
 	resp = e.do(http.MethodGet, e.url("/page.html?v=2"), "Range", "bytes=0-")
 	if resp.StatusCode != http.StatusUnprocessableEntity {
 		t.Errorf("html with Range: status = %d, want 422", resp.StatusCode)
+	}
+}
+
+// A Range past the end of an image that is not cached yet gets the image
+// (as before streaming), not the origin's 416.
+func TestStreamUnsatisfiableRangeOnImage(t *testing.T) {
+	e := newStreamEnv(t, 4<<30)
+	resp := e.do(http.MethodGet, e.url("/image.png?416"), "Range", "bytes=999999-")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, e.pngBytes) {
+		t.Errorf("status = %d, %d bytes; want 200 with the image", resp.StatusCode, len(body))
+	}
+}
+
+// An origin that stalls in the middle of the body is an origin failure for
+// the circuit breaker (threshold 1 here), as in the buffered path.
+func TestStreamStallCountsAsFailure(t *testing.T) {
+	e := newStreamEnv(t, 4<<30)
+	resp := e.do(http.MethodGet, e.url("/stall.mp4"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err == nil {
+		t.Error("stalled stream ended cleanly, want an aborted connection")
+	}
+	if ok, _ := e.circuit.Allow(context.Background(), "127.0.0.1"); ok {
+		t.Error("a stalled origin body did not count toward the circuit breaker")
+	}
+}
+
+// When shutdown starts (StreamCtx), running streams end at once and the
+// origin transfer stops.
+func TestStreamEndsOnShutdown(t *testing.T) {
+	e := newStreamEnv(t, 4<<30)
+	resp := e.do(http.MethodGet, e.url("/slow.mp4"))
+	if _, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	e.stopStreams()
+	done := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, resp.Body); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("stream cut by shutdown ended cleanly, want an aborted connection")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream still running 3s after shutdown started")
+	}
+	select {
+	case <-e.slowDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin request still running after shutdown started")
+	}
+	if ok, _ := e.circuit.Allow(context.Background(), "127.0.0.1"); !ok {
+		t.Error("shutdown counted as an origin failure")
+	}
+}
+
+// Several ranges: the origin's multipart/byteranges (with its boundary) is
+// passed through as it is.
+func TestStreamMultipartRange(t *testing.T) {
+	e := newStreamEnv(t, 4<<30)
+	resp := e.do(http.MethodGet, e.url("/video.mp4"), "Range", "bytes=0-9,100-109")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "multipart/byteranges; boundary=") {
+		t.Fatalf("Content-Type = %q, want the origin's multipart/byteranges", ct)
+	}
+	if !bytes.Contains(body, []byte("Content-Range: bytes 100-109/")) {
+		t.Error("multipart body lost its parts")
 	}
 }
 

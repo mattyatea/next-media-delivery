@@ -23,6 +23,7 @@ package handler
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,37 +67,57 @@ func (h *ProxyHandler) streamer() fetcher.Opener {
 // serveStream opens rawURL with the client's Range and streams the response
 // if it is video / audio. knownCT is the type the media probe found ("" when
 // the request comes straight from a Range request). It returns false, having
-// written nothing, when the response is not video / audio, so the caller can
-// serve the request the buffered way.
+// written nothing, when the response is not (known to be) video / audio, so
+// the caller can serve the request the buffered way.
 func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth int, key, rawURL, domain, xcachePrefix string, wantFallback, debug bool, v variant.Variant, vkey, knownCT string) bool {
 	// The stream outlives REQUEST_TIMEOUT, so it runs on the request context
-	// from before the timeout: cancelled when the client disconnects, and on
-	// shutdown.
+	// from before the timeout: cancelled when the client disconnects, and
+	// when the server starts shutting down (StreamCtx).
 	base := middleware.Untimed(r.Context())
 	ctx, cancel := context.WithCancel(base)
 	defer cancel()
-	stop := context.AfterFunc(h.deps.ShutdownCtx, cancel)
-	defer stop()
+	stopping := h.streamStopCtx()
+	defer context.AfterFunc(stopping, cancel)()
+
+	// Until the response is known to be streamed, the usual budgets apply:
+	// REQUEST_TIMEOUT (the request context) and FETCH_TIMEOUT for the
+	// headers and the bytes sniffed. They are disarmed once it streams.
+	stopReq := context.AfterFunc(r.Context(), cancel)
+	classify := time.AfterFunc(h.fetchTimeout(), cancel)
+	disarm := func() bool {
+		a, b := stopReq(), classify.Stop()
+		return a && b
+	}
+	defer disarm()
 
 	t0 := time.Now()
 	s, err := h.streamer().Open(ctx, rawURL, r.Header)
 	fetchDur := time.Since(t0)
 	if err != nil {
-		if ctx.Err() != nil {
-			// The client left, or the server is stopping, before the origin
-			// answered: not an origin failure.
-			if base.Err() == nil {
-				response.WriteError(w, http.StatusServiceUnavailable, h.deps.Cfg.Cache.Control5XX, xcachePrefix+", ORI=TIMEOUT", key, vkey)
-			}
+		if base.Err() != nil {
+			return true // the client left: not an origin failure, nobody to answer
+		}
+		if stopping.Err() != nil {
+			response.WriteError(w, http.StatusServiceUnavailable, h.deps.Cfg.Cache.Control5XX, xcachePrefix+", ORI=TIMEOUT", key, vkey)
 			return true
+		}
+		if ctx.Err() != nil {
+			// REQUEST_TIMEOUT / FETCH_TIMEOUT: a timeout like the buffered path's.
+			err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
 		}
 		h.handleFetchError(ctx, w, r, depth, key, rawURL, h.fetchError(ctx, domain, err), xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
 
-	// 416 is about this Range, not about the file: pass it through without
-	// a negative cache entry, a circuit breaker failure or edge caching.
 	if s.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if knownCT == "" {
+			// Not known to be media (an image answers 416 to a Range past
+			// its end too): serve it the buffered way, without the Range.
+			return false
+		}
+		// 416 is about this Range, not about the file: pass it through
+		// without a negative cache entry, a circuit breaker failure or
+		// edge caching.
 		if cr := s.Header.Get("Content-Range"); cr != "" {
 			w.Header().Set("Content-Range", cr)
 		}
@@ -112,8 +133,10 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 
 	// Is it video / audio? A declared video/* or audio/* is; a declared
 	// image/* is not; a generic type (application/octet-stream from object
-	// storage) is what the probe found, or else what the first bytes say
-	// (only when the body starts at the beginning of the file).
+	// storage) is decided by the first bytes when the body starts at the
+	// beginning of the file, else by what the probe found. A multipart 206
+	// (several ranges) of a known media file keeps its own Content-Type,
+	// which carries the boundary.
 	declared := s.Header.Get("Content-Type")
 	var body io.Reader = s.Body
 	ct := ""
@@ -121,12 +144,14 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 	case fetcher.IsStreamableMediaType(declared):
 		ct = declared
 	case fetcher.IsMediaType(declared):
-	case knownCT != "":
-		ct = knownCT
+	case knownCT != "" && strings.HasPrefix(strings.ToLower(declared), "multipart/byteranges"):
+		ct = declared
 	case startsAtZero(s):
 		br := bufio.NewReaderSize(s.Body, 512)
 		ct = fetcher.SniffStreamableMedia(declared, br)
 		body = br
+	case knownCT != "":
+		ct = knownCT
 	}
 	if ct == "" {
 		return false
@@ -138,7 +163,14 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 		h.handleOriginError(ctx, w, key, rawURL, &fileTooLargeError{}, xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
-	h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
+	if !disarm() {
+		// A budget ran out while sniffing.
+		if base.Err() != nil {
+			return true
+		}
+		h.handleFetchError(ctx, w, r, depth, key, rawURL, h.fetchError(ctx, domain, context.DeadlineExceeded), xcachePrefix, wantFallback, fetchDur, v, vkey)
+		return true
+	}
 
 	acceptRanges := s.Header.Get("Accept-Ranges")
 	if acceptRanges == "" && s.StatusCode == http.StatusPartialContent {
@@ -162,6 +194,7 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 		Variant:         vkey,
 	})
 	if r.Method == http.MethodHead {
+		h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
 		return true
 	}
 
@@ -193,18 +226,44 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 			}
 		}
 		if rerr == io.EOF {
+			// Like the buffered path, success is the whole body, not the headers.
+			h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
 			return true
 		}
 		if rerr != nil {
-			if ctx.Err() != nil {
-				return true
+			if base.Err() != nil {
+				return true // the client left
 			}
-			// The origin failed midway: the status line is gone already, so
-			// cut the connection rather than end a truncated body cleanly.
-			slog.Warn("origin media stream failed", "url", rawURL, "written", written, "err", rerr)
+			if stopping.Err() != nil {
+				slog.Info("media stream cut by shutdown", "url", rawURL, "written", written)
+			} else {
+				// The origin failed midway (stalled past FETCH_TIMEOUT, or
+				// cut): an origin failure, as in the buffered path.
+				h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
+				slog.Warn("origin media stream failed", "url", rawURL, "written", written, "err", rerr)
+			}
+			// The status line is gone already, so cut the connection rather
+			// than end a truncated body cleanly.
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+// streamStopCtx is cancelled when the server starts shutting down
+// (Deps.StreamCtx), so that streams end before the shutdown window does.
+func (h *ProxyHandler) streamStopCtx() context.Context {
+	if h.deps.StreamCtx != nil {
+		return h.deps.StreamCtx
+	}
+	return h.deps.ShutdownCtx
+}
+
+// fetchTimeout is FETCH_TIMEOUT, or 30s when unset.
+func (h *ProxyHandler) fetchTimeout() time.Duration {
+	if d := h.deps.Cfg.Fetch.Timeout; d > 0 {
+		return d
+	}
+	return 30 * time.Second
 }
 
 // startsAtZero reports whether the body starts at the first byte of the file
