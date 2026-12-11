@@ -72,6 +72,11 @@ type FetchConfig struct {
 	Timeout      time.Duration
 	MaxRedirects int
 	MaxFileSize  int64
+	// StreamMaxFileSize is the largest video / audio that is streamed to the
+	// client instead of being fetched whole (STREAM_MAX_FILE_SIZE, fork
+	// addition). 0 disables streaming: video / audio then go through the
+	// buffered path and MAX_FILE_SIZE like before.
+	StreamMaxFileSize int64
 	// UserAgent overrides the outbound User-Agent (FETCH_USER_AGENT, fork
 	// addition). "{version}" is replaced with the build version. Empty means
 	// the built-in default.
@@ -185,6 +190,7 @@ func Load() (*Config, error) {
 	cfg.Fetch.Timeout = getEnvDuration("FETCH_TIMEOUT", 30*time.Second)
 	cfg.Fetch.MaxRedirects = getEnvInt("FETCH_MAX_REDIRECTS", 3)
 	cfg.Fetch.MaxFileSize = getEnvBytes("MAX_FILE_SIZE", 250*1024*1024) // 250MiB
+	cfg.Fetch.StreamMaxFileSize = getEnvBytes("STREAM_MAX_FILE_SIZE", 4*1024*1024*1024) // 4GiB
 	cfg.Fetch.UserAgent = os.Getenv("FETCH_USER_AGENT")
 
 	cfg.L2.Backend = os.Getenv("L2_BACKEND")

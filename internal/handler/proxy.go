@@ -307,6 +307,16 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 		}
 	}
 
+	// 9.7. A Range request for a plain URL (fork addition) is a media player
+	// reading a video or audio: open the origin with the Range and stream the
+	// answer. If it turns out not to be video / audio, nothing has been
+	// written and the request continues below like any other.
+	if v == variant.Raw && h.streamer() != nil && r.Header.Get("Range") != "" {
+		if h.serveStream(w, r, depth, key, rawURL, domain, xcachePrefix, wantFallback, debug, v, vkey, "") {
+			return
+		}
+	}
+
 	// 10. Origin fetch.
 	// debug=true bypasses singleflight to ensure a fresh request every time.
 	var sfVal *sfResult
@@ -342,6 +352,16 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 				key, vkey)
 			return
 		}
+	}
+
+	// The origin answered with video / audio (fork addition): nothing was
+	// buffered; every waiter streams it with its own request (and Range).
+	if sme, ok := sfVal.originErr.(*streamMediaError); ok {
+		if !h.serveStream(w, r, depth, key, rawURL, domain, xcachePrefix, wantFallback, debug, v, vkey, sme.contentType) {
+			// The origin stopped serving media between the two requests.
+			h.handleOriginError(ctx, w, key, rawURL, errors.New("origin no longer serves media"), xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
+		}
+		return
 	}
 
 	// Origin returned an error (4xx/5xx); fetchDur is still valid.
@@ -409,52 +429,27 @@ func (h *ProxyHandler) sharedFetch(key, rawURL string, v variant.Variant, f form
 // originFetch performs the actual fetch + convert pipeline.
 // Called via sharedFetch, so it runs at most once per key per burst.
 func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v variant.Variant, f format.OutputFormat, domain string, debug, noAnim bool) (*sfResult, error) {
+	// A plain URL may be a video or audio to stream (fork addition): the
+	// fetcher then stops at the response headers instead of buffering it.
+	if v == variant.Raw && h.streamer() != nil {
+		ctx = fetcher.WithMediaProbe(ctx)
+	}
+
 	// Fetch.
 	t0 := time.Now()
 	result, err := h.deps.Fetcher.Fetch(ctx, rawURL)
 	fetchDur := time.Since(t0)
 	if err != nil {
-		// The origin redirected to one of our own proxies instead of to the
-		// media (fork addition): unwrap it in the handler, with the variant
-		// flags of the redirect merged in.
-		var pr *fetcher.ProxyRedirectError
-		if errors.As(err, &pr) {
-			return &sfResult{fetchDur: fetchDur, originErr: pr}, nil
+		var sm *fetcher.StreamMediaError
+		if errors.As(err, &sm) {
+			h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
+			return &sfResult{fetchDur: fetchDur, skipCache: true, originErr: &streamMediaError{contentType: sm.ContentType}}, nil
 		}
-		if errors.Is(err, fetcher.ErrFileTooLarge) {
-			return &sfResult{fetchDur: fetchDur, originErr: &fileTooLargeError{}}, nil
-		}
-		// A redirect target or a dialed IP is blacklisted: our policy, not
-		// an origin failure, so the circuit breaker does not count it.
-		if errors.Is(err, fetcher.ErrDenied) {
-			return &sfResult{fetchDur: fetchDur, originErr: &deniedError{err: err}}, nil
-		}
-		h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
-		return &sfResult{fetchDur: fetchDur, originErr: &networkError{err: err, timeout: isTimeoutError(err)}}, nil
-	}
-	if result.StatusCode == http.StatusTooManyRequests {
-		// Fork addition: a 429 is remembered only for the per-host duration
-		// (Retry-After, capped by RATELIMIT_RETRY_HOSTS / _DEFAULT), not for
-		// NEGATIVE_CACHE_TTL_40X, and it does not count toward the circuit
-		// breaker. See internal/ratelimit.
-		ttl := h.deps.Cfg.RateLimit.Policy().TTL(result.RetryAfter, result.HasRetryAfter, result.FinalHost, domain)
-		h.addNegativeCacheTTL(ctx, key, result.StatusCode, ttl)
-		// Open the host-wide window (both the requested host and the one
-		// that answered after redirects). It is not extended if already open.
-		h.deps.Backoff.Block(ttl, domain, result.FinalHost)
-		slog.Info("origin rate limited", "url", rawURL, "host", domain, "final_host", result.FinalHost,
-			"retry_after", result.RetryAfter, "has_retry_after", result.HasRetryAfter, "ttl", ttl)
-		return &sfResult{fetchDur: fetchDur, originErr: &originError{statusCode: result.StatusCode, retry: ttl}}, nil
+		return &sfResult{fetchDur: fetchDur, originErr: h.fetchError(ctx, domain, err)}, nil
 	}
 	if result.StatusCode < 200 || result.StatusCode >= 300 {
-		h.addNegativeCache(ctx, key, result.StatusCode)
-		// Circuit Breaker counts only 5xx (server-side failures).
-		// 4xx means content is missing, not that the server is down.
-		// Network-level failures (DNS, TCP, TLS, timeout) are counted in the err != nil branch above.
-		if result.StatusCode >= 500 {
-			h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
-		}
-		return &sfResult{fetchDur: fetchDur, originErr: &originError{statusCode: result.StatusCode}}, nil
+		return &sfResult{fetchDur: fetchDur, originErr: h.originStatusError(ctx, key, rawURL, domain,
+			result.StatusCode, result.RetryAfter, result.HasRetryAfter, result.FinalHost)}, nil
 	}
 
 	body, err := io.ReadAll(result.Body)
@@ -549,6 +544,57 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		originSize:   result.Size,
 		originFormat: originFormat,
 	}, nil
+}
+
+// fetchError classifies an error from the fetcher (no HTTP response) for
+// handleFetchError, counting real origin failures in the circuit breaker.
+// Shared by originFetch and serveStream.
+func (h *ProxyHandler) fetchError(ctx context.Context, domain string, err error) error {
+	// The origin redirected to one of our own proxies instead of to the
+	// media (fork addition): unwrap it in the handler, with the variant
+	// flags of the redirect merged in.
+	var pr *fetcher.ProxyRedirectError
+	if errors.As(err, &pr) {
+		return pr
+	}
+	if errors.Is(err, fetcher.ErrFileTooLarge) {
+		return &fileTooLargeError{}
+	}
+	// A redirect target or a dialed IP is blacklisted: our policy, not
+	// an origin failure, so the circuit breaker does not count it.
+	if errors.Is(err, fetcher.ErrDenied) {
+		return &deniedError{err: err}
+	}
+	h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
+	return &networkError{err: err, timeout: isTimeoutError(err)}
+}
+
+// originStatusError records a non-2xx origin status (negative cache, 429
+// window, circuit breaker) and returns the error for handleOriginError.
+// Shared by originFetch and serveStream.
+func (h *ProxyHandler) originStatusError(ctx context.Context, key, rawURL, domain string, status int, retryAfter time.Duration, hasRetryAfter bool, finalHost string) error {
+	if status == http.StatusTooManyRequests {
+		// Fork addition: a 429 is remembered only for the per-host duration
+		// (Retry-After, capped by RATELIMIT_RETRY_HOSTS / _DEFAULT), not for
+		// NEGATIVE_CACHE_TTL_40X, and it does not count toward the circuit
+		// breaker. See internal/ratelimit.
+		ttl := h.deps.Cfg.RateLimit.Policy().TTL(retryAfter, hasRetryAfter, finalHost, domain)
+		h.addNegativeCacheTTL(ctx, key, status, ttl)
+		// Open the host-wide window (both the requested host and the one
+		// that answered after redirects). It is not extended if already open.
+		h.deps.Backoff.Block(ttl, domain, finalHost)
+		slog.Info("origin rate limited", "url", rawURL, "host", domain, "final_host", finalHost,
+			"retry_after", retryAfter, "has_retry_after", hasRetryAfter, "ttl", ttl)
+		return &originError{statusCode: status, retry: ttl}
+	}
+	h.addNegativeCache(ctx, key, status)
+	// Circuit Breaker counts only 5xx (server-side failures).
+	// 4xx means content is missing, not that the server is down.
+	// Network-level failures (DNS, TCP, TLS, timeout) are counted in fetchError.
+	if status >= 500 {
+		h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
+	}
+	return &originError{statusCode: status}
 }
 
 // handleFetchError dispatches a fetch-level error: a redirect to one of our
@@ -1033,4 +1079,3 @@ func (r *bytesReader) Read(p []byte) (int, error) {
 	r.pos += n
 	return n, nil
 }
-

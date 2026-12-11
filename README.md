@@ -76,6 +76,9 @@ GET /proxy/{filename}?url={encoded_url}[&emoji=1][&avatar=1][&static=1][&preview
 | N | N | Y | 4xx (410・429以外) |（fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | オリジンの値を引き継ぐ | `max-age=1800` |
 | N | N | Y | 429 |（fallbackなし）オリジンのレート制限（フォークで追加。[429 の扱い](#429-の扱いフォークで追加)） | `L1=MISS, L2=MISS, ORI=ERR` | 429（`Retry-After` 付き） | `max-age=<429 の保持時間>` |
 | N | N | Y | - | オリジン応答が MAX_FILE_SIZE 超過 | `L1=MISS, L2=MISS, ORI=200` | 413 | `max-age=86400` |
+| N | N | Y | 200 / 206 | variant なしの video/* ・ audio/* をストリーム（フォークで追加。[動画・音声のストリーム](#動画音声のストリームフォークで追加)） | `L1=MISS, L2=MISS, ORI=200, STREAM`（206 のときは `ORI=206`） | オリジンの値（200 / 206） | `max-age=31536000, immutable` |
+| N | N | Y | 416 | ストリームで Range がファイルの範囲外（フォークで追加） | `L1=MISS, L2=MISS, ORI=416` | 416 | `no-store` |
+| N | N | Y | - | ストリームでファイルが STREAM_MAX_FILE_SIZE 超過（フォークで追加） | `L1=MISS, L2=MISS, ORI=200` | 413 | `max-age=86400` |
 | N | N | Y | timeout | （fallbackなし）タイムアウト・ネットワークエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | 5xx | （fallbackなし）オリジンエラー | `L1=MISS, L2=MISS, ORI=ERR` | 502 | `max-age=120, must-revalidate` |
 | N | N | Y | timeout | （fallbackあり）オリジンエラー | `L1=MISS, L2=MISS, ORI=TIMEOUT, L1=FALLBACK`| 200 | `max-age=120, must-revalidate`（フォークで変更。`CACHE_CONTROL_5XXERROR`） |
@@ -166,6 +169,46 @@ Misskey は、リモートのアバターなどの URL を、自分の `/proxy/`
 段数は `UNWRAP_MAX_DEPTH` で区切り、超えたら 403（`L1=DENY/BAD_REQ`）。
 リダイレクト先のホストがブラックリストにあっても、この判定が先に効く（プロキシへ戻るリダイレクトは「ループを外す対象」で、取得禁止のオリジンではない）。
 取り出した URL は、ほかのリクエストと同じくブラックリストと SSRF の検査（接続先 IP）を通る。
+
+### 動画・音声のストリーム（フォークで追加）
+
+Misskey は、リモートのドライブのファイルを動画も含めて `/proxy/image.webp?url=<元の URL>`（variant なし）で配る。
+これまではオリジンの本文を全部メモリに読んでから返していたので、`MAX_FILE_SIZE` を超える動画は 413 で再生できなかった。
+それ以下でも、全部を取り終えるまで再生が始まらず、シーク（Range）もできなかった。
+
+variant なしのリクエストで、オリジンの応答が video/* ・ audio/* のときは、メモリにためずに受け取ったそばからクライアントへ流す。
+
+- 判定は応答のヘッダの時点で行う。`Content-Type` が video/* ・ audio/* ならそれを使う。image/* なら従来どおり。`binary/octet-stream` などのあいまいな型なら、本文の先頭のバイトを読み進めずに覗いて判定する（[レスポンス Content-Type チェック](#レスポンス-content-type-チェック)と同じ判定に、QuickTime の `.mov` を足したもの）
+- クライアントの `Range` と `If-Range` をオリジンへ送り、オリジンの 200 / 206 と `Content-Range`・`Accept-Ranges`・`ETag`・`Last-Modified` を返す。オリジンが Range を無視して 200 を返したら、そのまま 200 で全体を返す。HEAD にも同じヘッダを返す
+- クライアントがオリジンと直接やりとりすることはない。オリジンへのリクエストは画像と同じ fetcher から出る（SSRF の検査、ブラックリスト、リダイレクトの規則、`CDN-Loop`、User-Agent）
+- L1・L2 には入れず、singleflight も使わない。リクエストごとにオリジンへのリクエストを 1 つ持ち、64 KiB のバッファで写すので、メモリはファイルの大きさで増えない
+- `Cache-Control` は成功時と同じ（`CACHE_CONTROL_SUCCESS`）。206 にも同じ値を付ける。`Nmd-Cache-Key` は `c=n`
+- 上限は `STREAM_MAX_FILE_SIZE`（既定 4GiB）。ファイル全体の大きさ（200 の `Content-Length`、206 の `Content-Range` の全体長）が超えていれば 413。大きさが分からないときは、上限を超えた時点で接続を切る。`0` でストリームを止め、従来どおり `MAX_FILE_SIZE` で読む
+- 応答全体の時間の上限は付けない（長い動画は見終わるまで続く）。オリジンのヘッダと、本文の 1 回ごとの読み込みは `FETCH_TIMEOUT` まで待つ。クライアントへの 1 回ごとの書き込みは `WRITE_TIMEOUT` まで待つ。`REQUEST_TIMEOUT` は効かないが、クライアントが切断したらオリジンへのリクエストも止める
+- オリジンのエラー（4xx・5xx・429・ネットワークエラー）は画像と同じに扱う（Negative Cache・Circuit Breaker・429 の窓・fallback）。ただし 416（Range が範囲外）はその Range だけの話なので、Negative Cache に入れず、`no-store` で返す。途中でオリジンが切れたら、クライアントへの接続も切る（途中で終わった本文を、正常に終わったように見せない）
+
+流れは次のとおり。
+
+```mermaid
+flowchart TD
+  A[variant なしのリクエスト] --> B{Range あり?}
+  B -- あり --> C[Range を付けてオリジンへ]
+  C --> D{video/* ・ audio/*?}
+  D -- はい --> S[そのまま流す 200 / 206]
+  D -- いいえ --> E
+  B -- なし --> E[singleflight でオリジンへ]
+  E --> F{ヘッダと先頭のバイトが video/* ・ audio/*?}
+  F -- いいえ --> G[従来どおり読んで返す・キャッシュする]
+  F -- はい --> H[読まずに閉じる]
+  H --> C2[リクエストごとに Range を付けてオリジンへ]
+  C2 --> S
+```
+
+Range の無いリクエストでは、判定のためにオリジンへのリクエストが 1 つ増える（ヘッダと先頭の 512 バイトまでで閉じる）。
+ブラウザーは動画の再生の最初から `Range: bytes=0-` を送るので、ほとんどは Range ありの経路を通る。
+
+`static=1` などの variant 付きのリクエスト（動画のサムネイルなど）は、従来どおり読んで変換する（`MAX_FILE_SIZE` を超えれば 413）。
+ストリームの導入より前に L1 に入った動画は、L1 から 200 で返る（Range は効かない）。
 
 ### fallback 画像
 
@@ -270,6 +313,8 @@ GET /proxy/{filename}?url=...&avatar=1
                            それ以外 → 200 レスポンス
   9.  L2 lookup      → HIT: Nmd-Cache="L1=MISS, L2=HIT"
                            L1 書き込み（非同期）、AccessTracker 更新（非同期）、レスポンス
+  9.7 ストリーム     → variant なしで Range 付きのリクエストは、Range を付けてオリジンへ送り、video/* ・ audio/* ならそのまま流す
+                       （フォークで追加。それ以外なら 10. へ進む。10. で video/* ・ audio/* と分かったときも、ここと同じく流す）
  10.  singleflight   → 同一キーへの並列リクエストをまとめ、フェッチ・変換を 1 回だけ実行
        a. SSRF guard: TCP 接続の直前に、接続先 IP がプライベート/予約済みでないか検証（dialer の Control）
        b. fetcher.Fetch() → 取得失敗（40x/5xx）の場合:
@@ -659,6 +704,7 @@ Negative Cache (142 entries):
 | `REDIS_DB` | `0` | Redis DB 番号 |
 | `ASYNC_WRITE_TIMEOUT` | `30s` | L1/L2キャッシュ書き込み・AccessTracker更新の非同期goroutineタイムアウト |
 | `MAX_FILE_SIZE` | `250MiB` | オリジンフェッチの最大サイズ |
+| `STREAM_MAX_FILE_SIZE` | `4GiB` | variant なしの video/* ・ audio/* をストリームで返すときの、ファイルの最大サイズ（フォークで追加）。`0` でストリームを止める |
 | `FETCH_TIMEOUT` | `30s` | オリジンフェッチのタイムアウト |
 | `FETCH_MAX_REDIRECTS` | `3` | オリジンフェッチ時のリダイレクト追従上限 |
 | `REQUEST_TIMEOUT` | `60s` | リクエスト全体のタイムアウト（フェッチ+変換含む） |
@@ -946,7 +992,7 @@ Loki への転送を前提とした JSON 構造化ログを出力する。アク
 
 - **IdleTimeout**: デフォルト無制限のため明示的に設定する（例: 60s）。アイドル接続の蓄積を防ぐ
 - **ReadHeaderTimeout / ReadTimeout**: 10s / 30s（固定）。ヘッダを少しずつ送って接続を握り続けるクライアント（Slowloris）を切る。proxy・admin の両方
-- **WriteTimeout**: `WRITE_TIMEOUT`（既定 120s）。リクエストのヘッダを読み終えてからレスポンスを書き終えるまでの上限。`REQUEST_TIMEOUT`（フェッチ・変換）の残りがボディの送信に使える。極端に遅く読むクライアントが、メモリ上のレスポンスのボディを握り続けないようにする。大きな動画を遅い回線へ直接返す構成では、この時間内に送り切れないと途中で切れる
+- **WriteTimeout**: `WRITE_TIMEOUT`（既定 120s）。リクエストのヘッダを読み終えてからレスポンスを書き終えるまでの上限。`REQUEST_TIMEOUT`（フェッチ・変換）の残りがボディの送信に使える。極端に遅く読むクライアントが、メモリ上のレスポンスのボディを握り続けないようにする。動画・音声のストリーム（フォークで追加）では、応答全体ではなく 1 回ごとの書き込みの上限として使う
 - **最大同時接続数**: 大量リクエストによるgoroutine爆発を防ぐためセマフォで制限する
 
 ### HTTPクライアント（オリジン側）

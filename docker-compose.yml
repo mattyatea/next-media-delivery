@@ -37,6 +37,8 @@ services:
           - ra5.octet-origin
           - ra3600.octet-origin
           - fb.octet-origin
+          # 20-stream.sh（フォークで追加）: 18 が octet-origin を 429 の窓に入れたあとでも取れるように
+          - stream.octet-origin
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/test-image.png"]
       interval: 2s
