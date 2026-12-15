@@ -4,8 +4,10 @@ package handler
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +49,24 @@ func TestFSL2SharedBetweenPods(t *testing.T) {
 	if rec = b.get("https://img.remote.example/a.png"); rec.Header().Get("Nmd-Cache") != "L1=HIT" {
 		t.Errorf("pod B 2nd: %q", rec.Header().Get("Nmd-Cache"))
 	}
+	assertCacheMetrics(t, a.h, "0", "0", "1", "0")
+	assertCacheMetrics(t, b.h, "1", "1", "0", "0")
+}
+
+func assertCacheMetrics(t *testing.T, h *ProxyHandler, l1, l2, miss, negative string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.Metrics(rec, httptest.NewRequest("GET", "/metrics", nil))
+	want := `# TYPE nmd_cache_lookups_total counter
+nmd_cache_lookups_total{result="l1"} ` + l1 + `
+nmd_cache_lookups_total{result="l2"} ` + l2 + `
+nmd_cache_lookups_total{result="miss"} ` + miss + `
+nmd_cache_lookups_total{result="negative"} ` + negative + `
+# TYPE nmd_l2_fs_timeouts_total counter
+nmd_l2_fs_timeouts_total 0`
+	if strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("metrics:\n%s\nwant:\n%s", rec.Body, want)
+	}
 }
 
 func TestFSL2StoresOnlySuccess(t *testing.T) {
@@ -57,6 +77,7 @@ func TestFSL2StoresOnlySuccess(t *testing.T) {
 	fh.get("https://img.remote.example/429")               // 429
 	fh.get("https://img.remote.example/429", "fallback=1") // dummy image
 	fh.h.deps.WG.Wait()
+	assertCacheMetrics(t, fh.h, "0", "0", "1", "1")
 	n := 0
 	filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error { //nolint:errcheck
 		if err == nil && !info.IsDir() {

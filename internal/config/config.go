@@ -30,6 +30,7 @@ type Config struct {
 type ServerConfig struct {
 	Host           string
 	Port           int
+	MetricsPort    int
 	RequestTimeout time.Duration
 	WriteTimeout   time.Duration
 	CDNName        string
@@ -158,6 +159,7 @@ func Load() (*Config, error) {
 
 	cfg.Server.Host = getEnv("HOST", "0.0.0.0")
 	cfg.Server.Port = getEnvInt("PORT", 3000)
+	cfg.Server.MetricsPort = getEnvInt("METRICS_PORT", 0)
 	cfg.Server.RequestTimeout = getEnvDuration("REQUEST_TIMEOUT", 60*time.Second)
 	cfg.Server.WriteTimeout = getEnvDuration("WRITE_TIMEOUT", 120*time.Second)
 	cfg.Server.CDNName = os.Getenv("CDN_NAME")
@@ -261,6 +263,9 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if p := c.Server.MetricsPort; p != 0 && (p < 1 || p > 65535 || p == c.Server.Port || p == c.Admin.Port) {
+		return fmt.Errorf("METRICS_PORT must be 0 or a distinct port in 1..65535")
+	}
 	if c.Server.WriteTimeout > 0 && c.Server.WriteTimeout <= c.Server.RequestTimeout {
 		return fmt.Errorf("WRITE_TIMEOUT (%s) must be greater than REQUEST_TIMEOUT (%s)",
 			c.Server.WriteTimeout, c.Server.RequestTimeout)

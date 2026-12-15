@@ -24,10 +24,11 @@ const (
 	defaultReadTimeout       = 30 * time.Second
 )
 
-// Server holds both the proxy and admin HTTP servers.
+// Server holds the proxy, admin and optional metrics HTTP servers.
 type Server struct {
-	proxy *http.Server
-	admin *http.Server
+	proxy   *http.Server
+	admin   *http.Server
+	metrics *http.Server
 	// wg tracks in-flight async goroutines (L1/L2 writes, AccessTracker updates).
 	wg sync.WaitGroup
 }
@@ -82,6 +83,20 @@ func (s *Server) SetHandlers(proxyMux, adminMux http.Handler) {
 	s.admin.Handler = adminMux
 }
 
+// EnableMetrics isolates scrapes from the localhost-only admin mux.
+func (s *Server) EnableMetrics(host string, port int, handler http.HandlerFunc) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", handler)
+	s.metrics = &http.Server{
+		Addr:              net.JoinHostPort(host, fmt.Sprint(port)),
+		Handler:           mux,
+		ReadHeaderTimeout: s.proxy.ReadHeaderTimeout,
+		ReadTimeout:       s.proxy.ReadTimeout,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       s.proxy.IdleTimeout,
+	}
+}
+
 // OnShutdown registers f to run when the proxy server starts shutting down,
 // before it waits for active requests (http.Server.RegisterOnShutdown; fork
 // addition, used to end streamed videos).
@@ -94,32 +109,28 @@ func (s *Server) WaitGroup() *sync.WaitGroup {
 	return &s.wg
 }
 
-// Run starts both servers and blocks until SIGTERM/SIGINT, then shuts down gracefully.
+// Run starts the servers and blocks until SIGTERM/SIGINT, then shuts down gracefully.
 func (s *Server) Run() error {
-	proxyErrCh := make(chan error, 1)
-	adminErrCh := make(chan error, 1)
-
-	go func() {
-		slog.Info("proxy server listening", "addr", s.proxy.Addr)
-		if err := s.proxy.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			proxyErrCh <- err
-		}
-	}()
-	go func() {
-		slog.Info("admin server listening", "addr", s.admin.Addr)
-		if err := s.admin.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			adminErrCh <- err
-		}
-	}()
+	servers := map[string]*http.Server{"proxy": s.proxy, "admin": s.admin}
+	if s.metrics != nil {
+		servers["metrics"] = s.metrics
+	}
+	errCh := make(chan error, len(servers))
+	for name, srv := range servers {
+		go func() {
+			slog.Info(name+" server listening", "addr", srv.Addr)
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("%s server: %w", name, err)
+			}
+		}()
+	}
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGTERM, syscall.SIGINT)
 
 	select {
-	case err := <-proxyErrCh:
-		return fmt.Errorf("proxy server: %w", err)
-	case err := <-adminErrCh:
-		return fmt.Errorf("admin server: %w", err)
+	case err := <-errCh:
+		return err
 	case sig := <-quit:
 		slog.Info("shutdown signal received", "signal", sig)
 	}
@@ -133,6 +144,11 @@ func (s *Server) Run() error {
 	}
 	if err := s.admin.Shutdown(ctx); err != nil {
 		slog.Error("admin shutdown error", "err", err)
+	}
+	if s.metrics != nil {
+		if err := s.metrics.Shutdown(ctx); err != nil {
+			slog.Error("metrics shutdown error", "err", err)
+		}
 	}
 
 	// Wait for in-flight async goroutines.
