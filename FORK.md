@@ -8,6 +8,7 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 
 | 何を | 本家 | このフォーク | 主なファイル |
 |---|---|---|---|
+| DNS でホストが見つからないとき | 新規接続のたびに名前解決する | 実際に失敗したホストの名前解決を 60 秒間省く（最大 1,024 ホスト）。一時的な失敗・タイムアウトは対象外。ヒットは Circuit Breaker の失敗に数えない | `internal/fetcher/dns.go`・`internal/fetcher/ssrf.go`・`internal/handler/proxy.go` |
 | オリジンへの User-Agent | `NextMediaDelivery/<版> (+https://github.com/highemerly/media-delivery; misskey compatible media proxy; instance=<CDN_NAME>)` | `nanasphere-mediaproxy/<版> (+https://nanasphere.7si.app)`。`FETCH_USER_AGENT` で変えられる（`{version}` を版に置き換える） | `internal/fetcher/fetcher.go` |
 | 429 の扱い | ほかの 4xx と同じ（Cache-Control `CACHE_CONTROL_4XXERROR`、Negative Cache `NEGATIVE_CACHE_TTL_40X`＝既定 24 時間、fallback は `CACHE_CONTROL_FAILOVER`＝既定 1 日） | ホストごとの短い時間（`RATELIMIT_RETRY_HOSTS`・`RATELIMIT_RETRY_DEFAULT`、`Retry-After` があればそれと短いほう）を、エラーの応答・Negative Cache・fallback のすべてに使う。`Retry-After` を付けて返す | `internal/ratelimit/`・`internal/handler/proxy.go` |
 | 429 を返したホストへの送信 | 止めない（ほかの URL はそのまま取りに行く） | 最初の 429 から同じ時間、そのホストには送らず、キャッシュに無い URL にはすぐに 429 かダミー画像を返す（max-age は窓の残り時間）。`RATELIMIT_HOST_BACKOFF=false` で止められる | `internal/ratelimit/backoff.go`・`internal/handler/proxy.go` |
