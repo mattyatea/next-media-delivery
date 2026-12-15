@@ -129,7 +129,7 @@ func newSSRFTransport(allowedPrivateCIDRs []string, deny Denylist) *ssrfTranspor
 		KeepAlive: 30 * time.Second,
 		Control:   guard.control,
 	}
-	base.DialContext = dialer.DialContext
+	base.DialContext = cacheDNSNotFound(dialer.DialContext, time.Now)
 	return &ssrfTransport{base: base, guard: guard}
 }
 

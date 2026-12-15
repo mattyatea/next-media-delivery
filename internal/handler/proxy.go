@@ -569,7 +569,9 @@ func (h *ProxyHandler) fetchError(ctx context.Context, domain string, err error)
 	if errors.Is(err, fetcher.ErrDenied) {
 		return &deniedError{err: err}
 	}
-	h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
+	if !errors.Is(err, fetcher.ErrCachedDNSNotFound) {
+		h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
+	}
 	return &networkError{err: err, timeout: isTimeoutError(err)}
 }
 
@@ -672,7 +674,11 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 
 	// Network error (timeout, DNS failure, TCP error, etc.).
 	if ne, ok := err.(*networkError); ok {
-		slog.Error("origin network error", "url", rawURL, "timeout", ne.timeout, "err", ne.err)
+		if errors.Is(ne.err, fetcher.ErrCachedDNSNotFound) {
+			slog.Debug("DNS not-found cache hit", "url", rawURL)
+		} else {
+			slog.Error("origin network error", "url", rawURL, "timeout", ne.timeout, "err", ne.err)
+		}
 		xcacheNet := xcachePrefix + ", ORI=TIMEOUT"
 		if wantFallback && h.deps.Fallback != nil {
 			img := h.deps.Fallback.Get(v)
