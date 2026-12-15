@@ -78,8 +78,9 @@ type Deps struct {
 
 // ProxyHandler is the main HTTP handler for /proxy/{filename}.
 type ProxyHandler struct {
-	deps Deps
-	sf   singleflight.Group
+	deps    Deps
+	sf      singleflight.Group
+	lookups cacheLookups
 }
 
 func NewProxyHandler(deps Deps) *ProxyHandler {
@@ -154,6 +155,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 
 	// 5. Negative cache check (skipped when debug=true).
 	if negEntry, hit, err := h.deps.NegCache.Get(ctx, key); !debug && err == nil && hit {
+		h.lookups.negative.Add(1)
 		xcache := negativeCacheXCache(negEntry.Status)
 		// For a 429 the remaining time is what is left of the entry, so the
 		// edge and the browser drop it when this Pod would ask again.
@@ -222,6 +224,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 	xcachePrefix := "L1=MISS"
 	if !debug {
 		if entry, err := h.deps.L1.Get(key); err == nil && entry != nil {
+			h.lookups.l1.Add(1)
 			h.asyncTrackerSet(key)
 			etag := weakETag(entry.StoredAt, entry.Size)
 			// RFC 9110 §13.1.3: If-None-Match takes precedence over If-Modified-Since.
@@ -262,6 +265,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 				body, readErr := io.ReadAll(obj.Body)
 				obj.Body.Close()
 				if readErr == nil {
+					h.lookups.l2.Add(1)
 					h.asyncL1Put(key, body, obj.ContentType)
 					h.asyncTrackerSet(key)
 					response.Write(w, response.Params{
@@ -281,6 +285,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 			}
 			xcachePrefix = "L1=MISS, L2=MISS"
 		}
+		h.lookups.miss.Add(1)
 	}
 
 	// 9.5. Host-wide 429 window (fork addition). A host that answered 429 is

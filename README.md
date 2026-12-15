@@ -589,6 +589,33 @@ type AccessTracker interface {
 
 `STORE_BACKEND=redis` 環境変数で切り替え（AccessTracker だけでなく Negative Cache・Circuit Breaker も同時に切り替わる）。Redis 使用時は AccessTracker の Set を非同期（fire-and-forget）にしてボトルネックを回避する。
 
+## キャッシュの計測（フォークで追加）
+
+`METRICS_PORT=3002` を指定すると、`HOST` の指定アドレスで `GET /metrics` を Prometheus テキスト形式で返す（未設定・`0` は無効）。
+認証はないため、公開用 Service や Ingress には追加せず、監視元だけが各 Pod のこのポートに接続できるようにする。
+管理用の `/stats` や purge はこのポートでは使えない。
+
+カウンターはプロセスの起動時に 0 に戻る。
+
+| 指標 | 数えるもの |
+|---|---|
+| `nmd_cache_lookups_total{result="l1"}` | L1 ヒット（304 を含む） |
+| `nmd_cache_lookups_total{result="l2"}` | L1 になく、L2 から本文を読み出せた回数 |
+| `nmd_cache_lookups_total{result="miss"}` | L1 と有効な L2 のどちらからも取得できなかった回数（読み取りエラーを含む） |
+| `nmd_cache_lookups_total{result="negative"}` | Negative Cache ヒット（fallback を返した場合も含む） |
+| `nmd_l2_fs_timeouts_total` | `L2_BACKEND=fs` のときだけ出力する、L2 のファイル操作のタイムアウト数（書き込みなども含む） |
+
+検索ごとに上の 4 種類の結果のどれかを 1 回数える。
+デバッグで検索を省いた場合は数えず、リダイレクト先を再検索した場合は別に数える。
+ミスは singleflight やストリーム配信の前に数えるため、オリジンへの送信数とは一致しない。
+直近 5 分間のヒット率（Negative Cache を除く）は次の式で求められる。
+
+```promql
+sum(rate(nmd_cache_lookups_total{result=~"l1|l2"}[5m]))
+/
+sum(rate(nmd_cache_lookups_total{result=~"l1|l2|miss"}[5m]))
+```
+
 ## 運用CLI
 
 CLI は `ADMIN_PORT`（デフォルト: `3001`）で待ち受ける管理用 HTTP エンドポイントのラッパーとして実装する。

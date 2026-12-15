@@ -203,6 +203,9 @@ func runServe(_ *cobra.Command, _ []string) error {
 	adminMux.HandleFunc("/cache/", makePurgeHandler(l1Cache, l2Store))
 
 	srv.SetHandlers(proxyMux, adminMux)
+	if cfg.Server.MetricsPort != 0 {
+		srv.EnableMetrics(cfg.Server.Host, cfg.Server.MetricsPort, proxyHandler.Metrics)
+	}
 
 	// Start background goroutines.
 	go l1.NewCleaner(l1Cache, tracker,
