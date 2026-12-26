@@ -21,7 +21,7 @@ type Request struct {
 	// Format specifies the desired output format.
 	// AVIF is supported only for emoji, avatar, and preview variants;
 	// other variants ignore this field and use their fixed output format.
-	Format  format.OutputFormat
+	Format format.OutputFormat
 	// NoAnimation forces a still image even for an animated source.
 	// Set from ?static on the emoji/avatar variants; other variants always
 	// produce a still image and ignore this field.
@@ -86,8 +86,8 @@ var allowedInputTypes = map[bimg.ImageType]bool{
 
 // BimgConverter uses libvips via bimg for image processing.
 type BimgConverter struct {
-	sem  *semaphore
-	cfg  Config
+	sem *semaphore
+	cfg Config
 }
 
 // New initialises libvips and returns a BimgConverter.
@@ -130,7 +130,8 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 		}
 	}
 
-	if err := c.checkInput(req.Data); err != nil {
+	size, err := c.checkInput(req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -139,19 +140,19 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 		return c.convertPNG(req.Data, 96, 96)
 
 	case variant.Emoji:
-		return c.convertToFormat(req.Data, maxResizeWidth, emojiHeight, req.Format)
+		return c.convertToFormat(req.Data, size, maxResizeWidth, emojiHeight, req.Format)
 
 	case variant.Avatar:
-		return c.convertToFormat(req.Data, maxResizeWidth, avatarHeight, req.Format)
+		return c.convertToFormat(req.Data, size, maxResizeWidth, avatarHeight, req.Format)
 
 	case variant.Preview:
-		return c.convertToFormat(req.Data, 200, 200, req.Format)
+		return c.convertToFormat(req.Data, size, 200, 200, req.Format)
 
 	case variant.Static:
-		return c.convertStatic(req.Data)
+		return c.convertStatic(req.Data, size)
 
 	case variant.OGP:
-		return c.convertOGP(req.Data)
+		return c.convertOGP(req.Data, size)
 
 	default:
 		return nil, fmt.Errorf("converter: unknown variant %v", req.Variant)
@@ -160,23 +161,24 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 
 // checkInput rejects inputs that must not reach a libvips decoder: formats
 // outside allowedInputTypes, and images larger than MaxPixels. Reading the
-// size only parses the header; the pixels are decoded later by Process.
-func (c *BimgConverter) checkInput(data []byte) error {
-	t := bimg.DetermineImageType(data)
+// size opens the image via libvips, so keep the dimensions for resizing.
+func (c *BimgConverter) checkInput(req Request) (bimg.ImageSize, error) {
+	t := bimg.DetermineImageType(req.Data)
 	if !allowedInputTypes[t] {
-		return fmt.Errorf("%w: %s", ErrUnsupportedInput, bimg.ImageTypeName(t))
+		return bimg.ImageSize{}, fmt.Errorf("%w: %s", ErrUnsupportedInput, bimg.ImageTypeName(t))
 	}
-	if c.cfg.MaxPixels <= 0 {
-		return nil
+	// Badges have a fixed output size independent of the input dimensions.
+	if c.cfg.MaxPixels <= 0 && req.Variant == variant.Badge {
+		return bimg.ImageSize{}, nil
 	}
-	size, err := bimg.NewImage(data).Size()
+	size, err := bimg.NewImage(req.Data).Size()
 	if err != nil {
-		return fmt.Errorf("converter: get size: %w", err)
+		return bimg.ImageSize{}, fmt.Errorf("converter: get size: %w", err)
 	}
-	if px := int64(size.Width) * int64(size.Height); px > c.cfg.MaxPixels {
-		return fmt.Errorf("%w: %dx%d", ErrTooManyPixels, size.Width, size.Height)
+	if px := int64(size.Width) * int64(size.Height); c.cfg.MaxPixels > 0 && px > c.cfg.MaxPixels {
+		return bimg.ImageSize{}, fmt.Errorf("%w: %dx%d", ErrTooManyPixels, size.Width, size.Height)
 	}
-	return nil
+	return size, nil
 }
 
 // keepAnimation reports whether an emoji/avatar request must be served as the
@@ -220,24 +222,19 @@ const staticMaxDimension = 2048
 // Strategy: write as WEBP with quality settings; libvips collapses animated
 // sources to a single frame when the target format doesn't support animation
 // (WEBP save in non-animated mode). For GIF we strip via a first-pass resize.
-func (c *BimgConverter) convertStatic(data []byte) (*Result, error) {
-	img := bimg.NewImage(data)
-	size, err := img.Size()
-	if err != nil {
-		return nil, fmt.Errorf("converter: get size: %w", err)
-	}
-
+func (c *BimgConverter) convertStatic(data []byte, size bimg.ImageSize) (*Result, error) {
 	// First convert to PNG (lossless, single frame) and shrink in the same
 	// pass. This forces libvips to flatten animation, and doing the shrink
 	// here keeps a huge source from becoming a huge intermediate PNG.
 	opts := bimg.Options{Type: bimg.PNG}
 	setResize(&opts, size, staticMaxDimension, staticMaxDimension)
-	intermediate, err := img.Process(opts)
+	intermediate, err := bimg.NewImage(data).Process(opts)
 	if err != nil {
 		// Fallback: try direct WebP conversion.
-		return c.convertWebP(data, staticMaxDimension, staticMaxDimension)
+		return c.convertWebP(data, opts)
 	}
-	return c.convertWebP(intermediate, 0, 0)
+	// The intermediate PNG already has the target dimensions.
+	return c.convertWebP(intermediate, bimg.Options{})
 }
 
 // Emoji and avatar geometry follows Misskey's media proxy (and media-proxy-rs):
@@ -256,30 +253,16 @@ const (
 	maxResizeWidth = 16383
 )
 
-// convertToFormat dispatches to convertAVIF or convertWebP based on the requested format.
-func (c *BimgConverter) convertToFormat(data []byte, maxW, maxH int, f format.OutputFormat) (*Result, error) {
-	if f == format.AVIF {
-		return c.convertAVIF(data, maxW, maxH)
-	}
-	return c.convertWebP(data, maxW, maxH)
-}
-
-func (c *BimgConverter) convertAVIF(data []byte, maxW, maxH int) (*Result, error) {
-	opts := bimg.Options{
-		Type:    bimg.AVIF,
-		Quality: c.cfg.AVIFQuality,
-		Speed:   c.cfg.AVIFSpeed,
+func (c *BimgConverter) convertToFormat(data []byte, size bimg.ImageSize, maxW, maxH int, f format.OutputFormat) (*Result, error) {
+	var opts bimg.Options
+	setResize(&opts, size, maxW, maxH)
+	if f != format.AVIF {
+		return c.convertWebP(data, opts)
 	}
 
-	if maxW > 0 || maxH > 0 {
-		img := bimg.NewImage(data)
-		size, err := img.Size()
-		if err != nil {
-			return nil, fmt.Errorf("converter: get size: %w", err)
-		}
-		setResize(&opts, size, maxW, maxH)
-	}
-
+	opts.Type = bimg.AVIF
+	opts.Quality = c.cfg.AVIFQuality
+	opts.Speed = c.cfg.AVIFSpeed
 	out, err := bimg.NewImage(data).Process(opts)
 	if err != nil {
 		return nil, fmt.Errorf("converter: avif: %w", err)
@@ -287,21 +270,9 @@ func (c *BimgConverter) convertAVIF(data []byte, maxW, maxH int) (*Result, error
 	return &Result{Data: out, ContentType: "image/avif"}, nil
 }
 
-func (c *BimgConverter) convertWebP(data []byte, maxW, maxH int) (*Result, error) {
-	opts := bimg.Options{
-		Type:    bimg.WEBP,
-		Quality: c.cfg.WebPQuality,
-	}
-
-	if maxW > 0 || maxH > 0 {
-		img := bimg.NewImage(data)
-		size, err := img.Size()
-		if err != nil {
-			return nil, fmt.Errorf("converter: get size: %w", err)
-		}
-		setResize(&opts, size, maxW, maxH)
-	}
-
+func (c *BimgConverter) convertWebP(data []byte, opts bimg.Options) (*Result, error) {
+	opts.Type = bimg.WEBP
+	opts.Quality = c.cfg.WebPQuality
 	out, err := bimg.NewImage(data).Process(opts)
 	if err != nil {
 		return nil, fmt.Errorf("converter: webp: %w", err)
@@ -323,12 +294,7 @@ const (
 // convertOGP produces an OG card WebP: width ≤ ogpMaxWidth, aspect ratio
 // preserved, no crop, no upscale, EXIF/metadata stripped. AVIF/other inputs are
 // decoded and re-encoded to WebP so X (Twitter) can render the OG card image.
-func (c *BimgConverter) convertOGP(data []byte) (*Result, error) {
-	img := bimg.NewImage(data)
-	size, err := img.Size()
-	if err != nil {
-		return nil, fmt.Errorf("converter: get size: %w", err)
-	}
+func (c *BimgConverter) convertOGP(data []byte, size bimg.ImageSize) (*Result, error) {
 	opts := bimg.Options{
 		Type:          bimg.WEBP,
 		Quality:       c.cfg.WebPQuality,
