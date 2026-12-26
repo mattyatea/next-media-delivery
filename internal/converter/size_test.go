@@ -3,6 +3,7 @@ package converter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -77,6 +78,40 @@ func TestConvertEmojiAvatarSize(t *testing.T) {
 			wantW := int(math.Round(float64(tt.srcW) * float64(size.Height) / float64(tt.srcH)))
 			if diff := size.Width - wantW; diff < -1 || diff > 1 {
 				t.Errorf("width = %d, want %d (+-1) for %dx%d", size.Width, wantW, tt.srcW, tt.srcH)
+			}
+		})
+	}
+}
+
+// Resizing still needs the original dimensions when the pixel limit is off.
+// Exactly MaxPixels is allowed; one pixel over must fail before conversion.
+func TestPreviewSizeWithPixelLimit(t *testing.T) {
+	const pixels = 400 * 240
+	src := solidPNG(t, 400, 240)
+	for _, tc := range []struct {
+		mime   string
+		format format.OutputFormat
+	}{
+		{"image/webp", format.WebP},
+		{"image/avif", format.AVIF},
+	} {
+		t.Run(tc.mime, func(t *testing.T) {
+			if tc.format == format.AVIF && (!bimg.IsTypeSupportedSave(bimg.AVIF) || !bimg.IsTypeSupported(bimg.AVIF)) {
+				t.Skip("libvips has no AVIF support")
+			}
+			req := Request{Data: src, Variant: variant.Preview, Format: tc.format}
+			for _, limit := range []int64{0, pixels} {
+				res, err := newInputTestConverter(limit).Convert(t.Context(), req)
+				if err != nil {
+					t.Fatalf("limit=%d: %v", limit, err)
+				}
+				size, err := bimg.NewImage(res.Data).Size()
+				if err != nil || res.ContentType != tc.mime || size.Width != 200 || size.Height != 120 {
+					t.Errorf("limit=%d: got %s %v, err=%v; want %s 200x120", limit, res.ContentType, size, err, tc.mime)
+				}
+			}
+			if _, err := newInputTestConverter(pixels-1).Convert(t.Context(), req); !errors.Is(err, ErrTooManyPixels) {
+				t.Errorf("over limit: got %v, want ErrTooManyPixels", err)
 			}
 		})
 	}
