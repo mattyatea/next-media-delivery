@@ -23,10 +23,13 @@ jobs:
           go-version-file: go.mod
 
       # bimg が cgo で libvips を使うため、ビルドにもテストにも要る
-      - name: Install libvips
+      # Ubuntu では HEIF の形式を認識できても、AVIF のエンコーダーとデコーダーは別パッケージ。
+      - name: Install libvips and AVIF codecs
         # apt のミラーが遅いと終わらないことがあるので、ステップにも短めに付ける
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvips-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvips-dev libheif-plugin-aomenc libheif-plugin-dav1d
 
       - name: Vet
         run: go vet ./...
