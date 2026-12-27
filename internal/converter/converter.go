@@ -64,6 +64,18 @@ type Config struct {
 // accepted for conversion (see allowedInputTypes).
 var ErrUnsupportedInput = errors.New("converter: unsupported input format")
 
+// UnsupportedInputError carries the format detected by bimg, independently
+// of any Content-Type or other values supplied by the origin.
+type UnsupportedInputError struct {
+	t bimg.ImageType
+}
+
+func (e *UnsupportedInputError) Unwrap() error     { return ErrUnsupportedInput }
+func (e *UnsupportedInputError) InputType() string { return bimg.ImageTypeName(e.t) }
+func (e *UnsupportedInputError) Error() string {
+	return ErrUnsupportedInput.Error() + ": " + e.InputType()
+}
+
 // ErrTooManyPixels is returned when the input exceeds Config.MaxPixels.
 var ErrTooManyPixels = errors.New("converter: input exceeds the pixel limit")
 
@@ -177,7 +189,7 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 func (c *BimgConverter) checkInput(req Request) (bimg.ImageSize, error) {
 	t := bimg.DetermineImageType(req.Data)
 	if !allowedInputTypes[t] {
-		return bimg.ImageSize{}, fmt.Errorf("%w: %s", ErrUnsupportedInput, bimg.ImageTypeName(t))
+		return bimg.ImageSize{}, &UnsupportedInputError{t: t}
 	}
 	// Badges have a fixed output size independent of the input dimensions.
 	if c.cfg.MaxPixels <= 0 && req.Variant == variant.Badge {

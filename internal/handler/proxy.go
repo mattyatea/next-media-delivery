@@ -333,7 +333,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 	if debug {
 		val, err := h.sharedFetch(key, rawURL, v, f, domain, debug, parsed.NoAnim)
 		if err != nil {
-			h.handleFetchError(ctx, w, r, depth, key, rawURL, err, xcachePrefix, wantFallback, 0, v, vkey)
+			h.handleFetchError(w, r, depth, key, err, xcachePrefix, wantFallback, 0, v, vkey)
 			return
 		}
 		sfVal = val
@@ -348,7 +348,7 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 		select {
 		case res := <-ch:
 			if res.Err != nil {
-				h.handleFetchError(ctx, w, r, depth, key, rawURL, res.Err, xcachePrefix, wantFallback, 0, v, vkey)
+				h.handleFetchError(w, r, depth, key, res.Err, xcachePrefix, wantFallback, 0, v, vkey)
 				return
 			}
 			sfVal = res.Val.(*sfResult)
@@ -369,14 +369,14 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 	if sme, ok := sfVal.originErr.(*streamMediaError); ok {
 		if !h.serveStream(w, r, depth, key, rawURL, domain, xcachePrefix, wantFallback, debug, v, vkey, sme.contentType) {
 			// The origin stopped serving media between the two requests.
-			h.handleOriginError(ctx, w, key, rawURL, errors.New("origin no longer serves media"), xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
+			h.handleOriginError(w, key, errors.New("origin no longer serves media"), xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
 		}
 		return
 	}
 
 	// Origin returned an error (4xx/5xx); fetchDur is still valid.
 	if sfVal.originErr != nil {
-		h.handleFetchError(ctx, w, r, depth, key, rawURL, sfVal.originErr, xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
+		h.handleFetchError(w, r, depth, key, sfVal.originErr, xcachePrefix, wantFallback, sfVal.fetchDur, v, vkey)
 		return
 	}
 
@@ -459,7 +459,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		return &sfResult{fetchDur: fetchDur, originErr: h.fetchError(ctx, domain, err)}, nil
 	}
 	if result.StatusCode < 200 || result.StatusCode >= 300 {
-		return &sfResult{fetchDur: fetchDur, originErr: h.originStatusError(ctx, key, rawURL, domain,
+		return &sfResult{fetchDur: fetchDur, originErr: h.originStatusError(ctx, key, domain,
 			result.StatusCode, result.RetryAfter, result.HasRetryAfter, result.FinalHost)}, nil
 	}
 
@@ -476,7 +476,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 	originCT := result.ContentType
 	if !isAllowedContentType(originCT) {
 		if sniffed := imageinfo.DetectContentType(body); sniffed != "" {
-			slog.Debug("origin content-type sniffed", "url", rawURL, "declared", result.ContentType, "sniffed", sniffed)
+			slog.Debug("origin content-type sniffed", "sniffed", sniffed)
 			originCT = sniffed
 		}
 	}
@@ -484,7 +484,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		return &sfResult{
 			fetchDur:  fetchDur,
 			skipCache: true,
-			originErr: &contentTypeError{contentType: result.ContentType},
+			originErr: &contentTypeError{},
 		}, nil
 	}
 
@@ -501,7 +501,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 			// decoded by the allowed libvips loaders, but every browser shows
 			// them as they are. Serve the original instead of a 502.
 			if ct := imageinfo.DetectContentType(body); passthroughTypes[ct] && len(body) <= passthroughMaxSize {
-				slog.Debug("unsupported input passed through", "url", rawURL, "content_type", ct, "size", len(body))
+				slog.Debug("unsupported input passed through", "content_type", ct, "size", len(body))
 				return &sfResult{
 					data:        body,
 					contentType: ct,
@@ -513,7 +513,8 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 			}
 		}
 		if err != nil {
-			slog.Error("conversion failed", "url", rawURL, "variant", v, "err", err)
+			// Log the failed conversion once, even when several callers share it.
+			logConversionFailure(err, v, len(body))
 			// Preserve the original bytes so that ?fallback can serve them
 			// as-is (200) instead of erroring. skipCache is set because the
 			// unconverted body must never populate the L1/L2 entry for this
@@ -569,18 +570,18 @@ func (h *ProxyHandler) fetchError(ctx context.Context, domain string, err error)
 	// A redirect target or a dialed IP is blacklisted: our policy, not
 	// an origin failure, so the circuit breaker does not count it.
 	if errors.Is(err, fetcher.ErrDenied) {
-		return &deniedError{err: err}
+		return &deniedError{}
 	}
 	if !errors.Is(err, fetcher.ErrCachedDNSNotFound) {
 		h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
 	}
-	return &networkError{err: err, timeout: isTimeoutError(err)}
+	return &networkError{reason: networkReason(err)}
 }
 
 // originStatusError records a non-2xx origin status (negative cache, 429
 // window, circuit breaker) and returns the error for handleOriginError.
 // Shared by originFetch and serveStream.
-func (h *ProxyHandler) originStatusError(ctx context.Context, key, rawURL, domain string, status int, retryAfter time.Duration, hasRetryAfter bool, finalHost string) error {
+func (h *ProxyHandler) originStatusError(ctx context.Context, key, domain string, status int, retryAfter time.Duration, hasRetryAfter bool, finalHost string) error {
 	if status == http.StatusTooManyRequests {
 		// Fork addition: a 429 is remembered only for the per-host duration
 		// (Retry-After, capped by RATELIMIT_RETRY_HOSTS / _DEFAULT), not for
@@ -591,7 +592,7 @@ func (h *ProxyHandler) originStatusError(ctx context.Context, key, rawURL, domai
 		// Open the host-wide window (both the requested host and the one
 		// that answered after redirects). It is not extended if already open.
 		h.deps.Backoff.Block(ttl, domain, finalHost)
-		slog.Info("origin rate limited", "url", rawURL, "host", domain, "final_host", finalHost,
+		slog.Info("origin rate limited", "different_host", finalHost != "" && domain != finalHost,
 			"retry_after", retryAfter, "has_retry_after", hasRetryAfter, "ttl", ttl)
 		return &originError{statusCode: status, retry: ttl}
 	}
@@ -608,13 +609,13 @@ func (h *ProxyHandler) originStatusError(ctx context.Context, key, rawURL, domai
 // handleFetchError dispatches a fetch-level error: a redirect to one of our
 // own proxies is unwrapped and the request is served again with the inner URL
 // (fork addition); everything else goes to handleOriginError.
-func (h *ProxyHandler) handleFetchError(ctx context.Context, w http.ResponseWriter, r *http.Request, depth int, key, rawURL string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
+func (h *ProxyHandler) handleFetchError(w http.ResponseWriter, r *http.Request, depth int, key string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
 	var pr *fetcher.ProxyRedirectError
 	if errors.As(err, &pr) {
 		h.serveProxyRedirect(w, r, depth, pr)
 		return
 	}
-	h.handleOriginError(ctx, w, key, rawURL, err, xcachePrefix, wantFallback, fetchDur, v, vkey)
+	h.handleOriginError(w, key, err, xcachePrefix, wantFallback, fetchDur, v, vkey)
 }
 
 // serveProxyRedirect serves the request again with the URL that a redirect to
@@ -627,7 +628,7 @@ func (h *ProxyHandler) serveProxyRedirect(w http.ResponseWriter, r *http.Request
 		limit = 5
 	}
 	if depth >= limit {
-		slog.Warn("redirect to own proxy nested too deeply", "url", pr.URL, "depth", depth)
+		slog.Warn("redirect to own proxy nested too deeply", "depth", depth)
 		response.WriteError(w, http.StatusForbidden,
 			h.deps.Cfg.Cache.ControlDeny,
 			"L1=DENY/BAD_REQ",
@@ -642,16 +643,16 @@ func (h *ProxyHandler) serveProxyRedirect(w http.ResponseWriter, r *http.Request
 	q.Set("url", pr.URL)
 	r2 := r.Clone(r.Context())
 	r2.URL.RawQuery = q.Encode()
-	slog.Info("unwrapped redirect to own proxy", "url", pr.URL, "depth", depth+1)
+	slog.Info("unwrapped redirect to own proxy", "depth", depth+1)
 	h.serve(w, r2, depth+1)
 }
 
-func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWriter, key, rawURL string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
+func (h *ProxyHandler) handleOriginError(w http.ResponseWriter, key string, err error, xcachePrefix string, wantFallback bool, fetchDur time.Duration, v variant.Variant, vkey string) {
 	// Blacklisted redirect target or resolved IP: same response as the
 	// up-front blacklist check (step 7), no fallback, not negatively cached
 	// (the blacklist can be reloaded at any time).
-	if de, ok := err.(*deniedError); ok {
-		slog.Warn("origin denied by blacklist", "url", rawURL, "err", de.err)
+	if _, ok := err.(*deniedError); ok {
+		slog.Warn("origin denied by blacklist")
 		response.WriteError(w, http.StatusForbidden,
 			h.deps.Cfg.Cache.ControlDeny,
 			"L1=DENY/BAD_DOMAIN",
@@ -661,7 +662,7 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 
 	// File too large: 413, no fallback, no cache.
 	if _, ok := err.(*fileTooLargeError); ok {
-		slog.Warn("origin response too large", "url", rawURL)
+		slog.Warn("origin response too large")
 		response.Write(w, response.Params{
 			StatusCode:   http.StatusRequestEntityTooLarge,
 			CacheControl: h.deps.Cfg.Cache.Control4XX,
@@ -676,13 +677,15 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 
 	// Network error (timeout, DNS failure, TCP error, etc.).
 	if ne, ok := err.(*networkError); ok {
-		if errors.Is(ne.err, fetcher.ErrCachedDNSNotFound) {
-			slog.Debug("DNS not-found cache hit", "url", rawURL)
+		fallback := wantFallback && h.deps.Fallback != nil
+		if ne.reason == cachedDNS {
+			slog.Debug("DNS not-found cache hit", "fallback", fallback)
 		} else {
-			slog.Error("origin network error", "url", rawURL, "timeout", ne.timeout, "err", ne.err)
+			slog.Error("origin network error", "reason", ne.reason, "timeout", ne.reason == "timeout",
+				"fetch_ms", fetchDur.Milliseconds(), "fallback", fallback)
 		}
 		xcacheNet := xcachePrefix + ", ORI=TIMEOUT"
-		if wantFallback && h.deps.Fallback != nil {
+		if fallback {
 			img := h.deps.Fallback.Get(v)
 			response.Write(w, response.Params{
 				StatusCode:   http.StatusOK,
@@ -716,7 +719,7 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 	// erroring; without it, return 502. Not cached (skipCache was set upstream).
 	if ce, ok := err.(*conversionError); ok {
 		if wantFallback {
-			slog.Warn("conversion failed; serving original via fallback", "url", rawURL)
+			slog.Warn("conversion failed; serving original via fallback", "variant", v)
 			response.Write(w, response.Params{
 				StatusCode:   http.StatusOK,
 				CacheControl: h.deps.Cfg.Cache.ControlFailover,
@@ -730,7 +733,6 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 			})
 			return
 		}
-		slog.Error("conversion failed", "url", rawURL)
 		response.Write(w, response.Params{
 			StatusCode:   http.StatusBadGateway,
 			CacheControl: h.deps.Cfg.Cache.Control5XX,
@@ -747,8 +749,8 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 
 	// Content-Type rejection: 422 Unprocessable Entity, no fallback.
 	// Note: this branch is only reached when debug=false (debug skips the Content-Type check).
-	if cte, ok := err.(*contentTypeError); ok {
-		slog.Warn("disallowed content-type from origin", "url", rawURL, "content_type", cte.contentType)
+	if _, ok := err.(*contentTypeError); ok {
+		slog.Warn("disallowed content-type from origin")
 		response.Write(w, response.Params{
 			StatusCode:   http.StatusUnprocessableEntity,
 			CacheControl: h.deps.Cfg.Cache.ControlDeny,
@@ -792,7 +794,7 @@ func (h *ProxyHandler) handleOriginError(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	slog.Error("origin fetch failed", "url", rawURL, "err", err)
+	slog.Error("origin fetch failed", "reason", networkReason(err), "fetch_ms", fetchDur.Milliseconds())
 	response.Write(w, response.Params{
 		StatusCode:   http.StatusBadGateway,
 		CacheControl: h.deps.Cfg.Cache.Control5XX,
@@ -893,24 +895,21 @@ type originError struct {
 
 // deniedError is returned when the fetcher refused a blacklisted redirect
 // target or IP (fetcher.ErrDenied).
-type deniedError struct {
-	err error
-}
+type deniedError struct{}
 
-func (e *deniedError) Error() string { return e.err.Error() }
+func (e *deniedError) Error() string { return "origin denied by blacklist" }
 
 // fileTooLargeError is returned when the origin response exceeds MAX_FILE_SIZE.
 type fileTooLargeError struct{}
 
 func (e *fileTooLargeError) Error() string { return "file too large" }
 
-// networkError wraps a fetch-level error (timeout, DNS, TCP, TLS).
+// networkError retains only the category of a fetch-level error.
 type networkError struct {
-	err     error
-	timeout bool
+	reason string
 }
 
-func (e *networkError) Error() string { return e.err.Error() }
+func (e *networkError) Error() string { return e.reason }
 
 // isTimeoutError returns true for context deadline exceeded or HTTP client timeout.
 func isTimeoutError(err error) bool {
@@ -940,13 +939,9 @@ type conversionError struct {
 func (e *conversionError) Error() string { return "conversion failed" }
 
 // contentTypeError is returned when the origin responds with a disallowed Content-Type.
-type contentTypeError struct {
-	contentType string
-}
+type contentTypeError struct{}
 
-func (e *contentTypeError) Error() string {
-	return fmt.Sprintf("disallowed content-type: %s", e.contentType)
-}
+func (e *contentTypeError) Error() string { return "disallowed content-type" }
 
 // isAllowedContentType returns true for image/*, video/*, and audio/* MIME types.
 func isAllowedContentType(ct string) bool {

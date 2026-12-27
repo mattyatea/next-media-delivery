@@ -1025,19 +1025,27 @@ Loki への転送を前提とした JSON 構造化ログを出力する。アク
 
 `LOG_LEVEL` 環境変数で設定（デフォルト: `INFO`）。
 
-### ログフォーマット
+### ログフォーマット（フォークで変更）
 
 ```json
 {
-  "level": "info",
-  "ts": "2026-03-16T12:34:56Z",
-  "msg": "circuit breaker opened: broken.fediverse.jp",
-  "url": "https://broken.fediverse.jp/aaa/bbb.jpeg"
+  "time": "2026-03-16T12:34:56Z",
+  "level": "ERROR",
+  "msg": "origin network error",
+  "reason": "dns_not_found",
+  "timeout": false,
+  "fetch_ms": 14,
+  "fallback": false
 }
 ```
 
-フィールドは `level`・`ts`・`msg` を共通として、必ず出力する。
-必要に応じて `url` を追加で出力するものとする。
+`time`・`level`・`msg` は共通。オリジンへのリクエスト、リダイレクト、変換、ストリーム配信のログには、DEBUG でも取得先 URL・ホスト名や外部エラーの原文を出さない。`net/http` のエラー本文にも URL が入ることがあるため。panic の回復時は値やリクエスト URL を省き、型を記録する。
+
+- 取得失敗時は `reason`（例：`dns_not_found`、`tls_hostname`、`timeout`、`connection_refused`）、取得時間 `fetch_ms`（ミリ秒）、代替画像を返すかどうかを記録する。DNS の失敗キャッシュに当たった場合は DEBUG のみ。
+- 429 では `retry_after`・`has_retry_after`・`ttl` と、応答したホストが最初のホストと異なるかを記録する。`retry_after`・`ttl` はナノ秒。
+- 変換失敗は処理1回につき ERROR 1行。`variant`、入力サイズ（バイト）、`reason` と、非対応形式なら検出した `input_type` を残す。元画像を返したときは別途 WARN を記録する。
+
+キャッシュキー、デバッグ時のレスポンスヘッダー、リバースプロキシのログ設定は対象外。
 
 ## 実装補足・チューニング
 

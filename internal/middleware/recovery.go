@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 )
@@ -18,7 +19,8 @@ func Recovery(h http.Handler) http.Handler {
 				if rec == http.ErrAbortHandler { //nolint:errorlint
 					panic(rec)
 				}
-				slog.Error("panic recovered", "panic", rec, "url", r.URL.String())
+				// Panic values may include the requested URL or a response body.
+				slog.Error("panic recovered", "panic_type", fmt.Sprintf("%T", rec))
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}
 		}()

@@ -105,7 +105,7 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 			// REQUEST_TIMEOUT / FETCH_TIMEOUT: a timeout like the buffered path's.
 			err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
 		}
-		h.handleFetchError(ctx, w, r, depth, key, rawURL, h.fetchError(ctx, domain, err), xcachePrefix, wantFallback, fetchDur, v, vkey)
+		h.handleFetchError(w, r, depth, key, h.fetchError(ctx, domain, err), xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
 
@@ -133,8 +133,8 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 		return true
 	}
 	if s.StatusCode < 200 || s.StatusCode >= 300 {
-		oerr := h.originStatusError(ctx, key, rawURL, domain, s.StatusCode, s.RetryAfter, s.HasRetryAfter, s.FinalHost)
-		h.handleOriginError(ctx, w, key, rawURL, oerr, xcachePrefix, wantFallback, fetchDur, v, vkey)
+		oerr := h.originStatusError(ctx, key, domain, s.StatusCode, s.RetryAfter, s.HasRetryAfter, s.FinalHost)
+		h.handleOriginError(w, key, oerr, xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
 	defer s.Body.Close()
@@ -167,8 +167,8 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 
 	limit := h.deps.Cfg.Fetch.StreamMaxFileSize
 	if size := fileSize(s); size > limit {
-		slog.Warn("origin media too large to stream", "url", rawURL, "size", size, "limit", limit)
-		h.handleOriginError(ctx, w, key, rawURL, &fileTooLargeError{}, xcachePrefix, wantFallback, fetchDur, v, vkey)
+		slog.Warn("origin media too large to stream", "size", size, "limit", limit)
+		h.handleOriginError(w, key, &fileTooLargeError{}, xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
 	if !disarm() {
@@ -176,7 +176,7 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 		if base.Err() != nil {
 			return true
 		}
-		h.handleFetchError(ctx, w, r, depth, key, rawURL, h.fetchError(ctx, domain, context.DeadlineExceeded), xcachePrefix, wantFallback, fetchDur, v, vkey)
+		h.handleFetchError(w, r, depth, key, h.fetchError(ctx, domain, context.DeadlineExceeded), xcachePrefix, wantFallback, fetchDur, v, vkey)
 		return true
 	}
 
@@ -222,7 +222,7 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 			written += int64(n)
 			if written > limit {
 				// The size was unknown up front (or wrong).
-				slog.Warn("origin media stream exceeded the limit", "url", rawURL, "limit", limit)
+				slog.Warn("origin media stream exceeded the limit", "limit", limit)
 				panic(http.ErrAbortHandler)
 			}
 			if writeIdle > 0 {
@@ -243,12 +243,12 @@ func (h *ProxyHandler) serveStream(w http.ResponseWriter, r *http.Request, depth
 				return true // the client left
 			}
 			if stopping.Err() != nil {
-				slog.Info("media stream cut by shutdown", "url", rawURL, "written", written)
+				slog.Info("media stream cut by shutdown", "written", written)
 			} else {
 				// The origin failed midway (stalled past FETCH_TIMEOUT, or
 				// cut): an origin failure, as in the buffered path.
 				h.deps.Circuit.RecordFailure(ctx, domain) //nolint:errcheck
-				slog.Warn("origin media stream failed", "url", rawURL, "written", written, "err", rerr)
+				slog.Warn("origin media stream failed", "written", written, "reason", networkReason(rerr))
 			}
 			// The status line is gone already, so cut the connection rather
 			// than end a truncated body cleanly.

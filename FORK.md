@@ -8,6 +8,7 @@ nanasphere（fd-sns.com などの Misskey のテナント）の共有のメデ�
 
 | 何を | 本家 | このフォーク | 主なファイル |
 |---|---|---|---|
+| 取得・変換のログ | 取得先 URL とエラーの原文を出力する | 通信や変換の失敗理由を分類し、URL・ホスト名・外部エラーの原文は記録しない。ストリーム、転送先、panic 回復時も対象 | `internal/handler/`・`internal/converter/converter.go`・`internal/middleware/recovery.go` |
 | 画像の寸法 | 画素数の検査時と縮小時にそれぞれ読み取る | 検査で得た寸法を同じリクエストの縮小処理でも使う。`CONVERT_MAX_PIXELS=0` でも縮小に必要な寸法は読み取る | `internal/converter/converter.go`・`internal/converter/size_test.go` |
 | 画像の受け渡し | 取得した本文をハンドラーで再度読み込む | 取得済みの画像バイト列を共有し、ファイルシステム L2 の読み書きでも再読込を省く。動画・音声のストリームは従来どおり | `internal/fetcher/fetcher.go`・`internal/cache/l2/`・`internal/handler/proxy.go` |
 | キャッシュと処理時間の計測 | 管理用 `/stats` | `METRICS_PORT` を指定すると専用ポートの `/metrics` でキャッシュの各結果、L2 のタイムアウト数、L2 読み取り・外部取得・変換待ち・変換の所要時間を取得できる | `internal/handler/metrics.go`・`internal/metrics/`・`internal/converter/converter.go`・`internal/server/server.go` |
