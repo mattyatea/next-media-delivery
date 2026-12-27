@@ -33,5 +33,6 @@ nmd_cache_lookups_total{result="negative"} %d
 	if c, ok := h.deps.Converter.(*converter.BimgConverter); ok {
 		c.WaitTime.Write(w, "convert_wait")
 		c.WorkTime.Write(w, "convert")
+		c.WriteVariantMetrics(w)
 	}
 }

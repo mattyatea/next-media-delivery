@@ -48,4 +48,13 @@ func TestStageDurations(t *testing.T) {
 	}
 	// The second preview is an L1 hit, and raw delivery skips conversion.
 	assertStageCounts(t, fh.h, map[string]int{"fetch": 2, "l2_read": 0, "convert_wait": 1, "convert": 1})
+	rec := httptest.NewRecorder()
+	fh.h.Metrics(rec, httptest.NewRequest("GET", "/metrics", nil))
+	text := rec.Body.String()
+	if strings.Count(text, "\nnmd_conversions_total{") != 7 ||
+		strings.Count(text, "\nnmd_conversion_seconds_total{") != 7 ||
+		!strings.Contains(text, "nmd_conversions_total{variant=\"preview\"} 1\n") ||
+		!strings.Contains(text, "nmd_conversions_total{variant=\"raw\"} 0\n") {
+		t.Errorf("unexpected conversion counters:\n%s", text)
+	}
 }

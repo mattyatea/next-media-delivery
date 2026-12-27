@@ -104,6 +104,7 @@ type BimgConverter struct {
 	cfg Config
 
 	WaitTime, WorkTime metrics.Duration
+	variants           variantTimings
 }
 
 // New initialises libvips and returns a BimgConverter.
@@ -141,6 +142,7 @@ func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, erro
 		elapsed := time.Since(acquired)
 		c.sem.Release()
 		c.WorkTime.Observe(elapsed)
+		c.variants.observe(req.Variant, elapsed)
 	}()
 
 	// Variants that serve the original bytes never decode them.
@@ -250,11 +252,14 @@ func (c *BimgConverter) convertStatic(data []byte, size bimg.ImageSize) (*Result
 	// First convert to PNG (lossless, single frame) and shrink in the same
 	// pass. This forces libvips to flatten animation, and doing the shrink
 	// here keeps a huge source from becoming a huge intermediate PNG.
-	opts := bimg.Options{Type: bimg.PNG}
+	// This lossless PNG only lives until the WebP encoder reads it. Prefer
+	// fast deflation to saving a few bytes while holding a conversion slot.
+	opts := bimg.Options{Type: bimg.PNG, Compression: 1}
 	setResize(&opts, size, staticMaxDimension, staticMaxDimension)
 	intermediate, err := bimg.NewImage(data).Process(opts)
 	if err != nil {
 		// Fallback: try direct WebP conversion.
+		opts.Compression = 0
 		return c.convertWebP(data, opts)
 	}
 	// The intermediate PNG already has the target dimensions.

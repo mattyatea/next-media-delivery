@@ -635,6 +635,14 @@ sum by (stage) (increase(nmd_stage_duration_seconds_count[15m]))
 - sum by (stage) (increase(nmd_stage_duration_seconds_bucket{le="3"}[15m]))
 ```
 
+`convert` の内訳は `nmd_conversions_total`（回数）と `nmd_conversion_seconds_total`（変換枠を使った秒数）で確認できる。`variant` は `raw`・`emoji`・`avatar`・`preview`・`badge`・`static`・`ogp` の7種類。通常の `raw` 配信やキャッシュヒットは変換枠を通らず、計上されない。待ち時間が長いときは、同じ時間帯に枠を長く使った処理を次の式で確認する。
+
+```promql
+sum by (variant) (increase(nmd_conversion_seconds_total[15m]))
+```
+
+`static` では先頭フレームを取り出すための一時 PNG だけ圧縮レベルを 1 にする。返す WebP の品質と `badge` の PNG 圧縮設定は変えない。
+
 ## 運用CLI
 
 CLI は `ADMIN_PORT`（デフォルト: `3001`）で待ち受ける管理用 HTTP エンドポイントのラッパーとして実装する。
