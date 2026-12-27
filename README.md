@@ -589,7 +589,7 @@ type AccessTracker interface {
 
 `STORE_BACKEND=redis` 環境変数で切り替え（AccessTracker だけでなく Negative Cache・Circuit Breaker も同時に切り替わる）。Redis 使用時は AccessTracker の Set を非同期（fire-and-forget）にしてボトルネックを回避する。
 
-## キャッシュの計測（フォークで追加）
+## キャッシュと処理時間の計測（フォークで追加）
 
 `METRICS_PORT=3002` を指定すると、`HOST` の指定アドレスで `GET /metrics` を Prometheus テキスト形式で返す（未設定・`0` は無効）。
 認証はないため、公開用 Service や Ingress には追加せず、監視元だけが各 Pod のこのポートに接続できるようにする。
@@ -614,6 +614,25 @@ type AccessTracker interface {
 sum(rate(nmd_cache_lookups_total{result=~"l1|l2"}[5m]))
 /
 sum(rate(nmd_cache_lookups_total{result=~"l1|l2|miss"}[5m]))
+```
+
+### 画像処理の所要時間
+
+`nmd_stage_duration_seconds` は処理が終了するたびに所要秒数を記録するヒストグラム。エラーで終わった処理も含む。URL・ホスト名・キーはラベルに使わない。
+
+| `stage` | 計測範囲 |
+|---|---|
+| `l2_read` | L2 の読み取り。ミスやタイムアウトも含む。L1 ヒット時と L2 無効時は計測しない |
+| `fetch` | 外部からの取得。画像は本文を読み終えるまで。動画・音声の判定後に別途行うストリーム転送は含まない |
+| `convert_wait` | 画像変換の空き枠を待つ時間。待機中のキャンセルも含む |
+| `convert` | 枠を取得してからの検査・変換時間。待機中にキャンセルされた場合は計測しない |
+
+同じ画像の取得を singleflight がまとめた場合、取得・変換は実行した回数だけ数える。各段階の件数と対象が異なるため、段階ごとの分位点を足しても応答時間にはならない。
+各段階で直近 15 分に 3 秒を超えた回数は次の式で確認できる。
+
+```promql
+sum by (stage) (increase(nmd_stage_duration_seconds_count[15m]))
+- sum by (stage) (increase(nmd_stage_duration_seconds_bucket{le="3"}[15m]))
 ```
 
 ## 運用CLI

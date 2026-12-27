@@ -1,9 +1,7 @@
 package handler
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,9 +46,8 @@ func (f *blockingFetcher) Fetch(ctx context.Context, _ string) (*fetcher.Result,
 		return nil, err
 	}
 	return &fetcher.Result{
-		Body:        io.NopCloser(bytes.NewReader(f.body)),
+		Body:        f.body,
 		ContentType: "image/png",
-		Size:        int64(len(f.body)),
 		StatusCode:  http.StatusOK,
 	}, nil
 }

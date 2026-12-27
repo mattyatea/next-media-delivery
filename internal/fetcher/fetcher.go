@@ -60,11 +60,11 @@ type Denylist interface {
 // (fork change). "{version}" is replaced with the build version.
 const DefaultUserAgent = "nanasphere-mediaproxy/{version} (+https://nanasphere.7si.app)"
 
-// Result holds a successfully fetched response.
+// Result holds the response to Fetch. On success the entire, size-checked
+// body is already in memory. Streaming video and audio use Open instead.
 type Result struct {
-	Body        io.ReadCloser
+	Body        []byte
 	ContentType string
-	Size        int64 // -1 if unknown
 	StatusCode  int
 	// RetryAfter is the parsed Retry-After header of a non-2xx response;
 	// HasRetryAfter is false when it was absent or unparsable (fork addition).
@@ -209,9 +209,8 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, rawURL string) (*Result, error)
 	}
 
 	return &Result{
-		Body:        io.NopCloser(io.NopCloser(newBytesReader(body))),
+		Body:        body,
 		ContentType: resp.Header.Get("Content-Type"),
-		Size:        int64(len(body)),
 		StatusCode:  resp.StatusCode,
 		FinalHost:   finalHost,
 	}, nil
@@ -230,13 +229,4 @@ func (f *HTTPFetcher) setRequestHeaders(req *http.Request) {
 			req.Header.Set("CDN-Loop", existing+", "+cdnInfo)
 		}
 	}
-}
-
-type bytesReader struct{ data []byte; pos int }
-func newBytesReader(data []byte) *bytesReader { return &bytesReader{data: data} }
-func (r *bytesReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.data) { return 0, io.EOF }
-	n := copy(p, r.data[r.pos:])
-	r.pos += n
-	return n, nil
 }

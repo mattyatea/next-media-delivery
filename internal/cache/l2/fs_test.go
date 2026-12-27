@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,8 +30,23 @@ func newTestStore(t *testing.T) *FSStore {
 
 func put(t *testing.T, s *FSStore, k string, body []byte, ct string) {
 	t.Helper()
-	if err := s.Put(context.Background(), k, bytes.NewReader(body), ct, int64(len(body))); err != nil {
+	if err := s.Put(context.Background(), k, body, ct); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFSBufferedObjectBoundaries(t *testing.T) {
+	s := NewFSStore(FSConfig{Dir: t.TempDir(), MaxObjectBytes: 4})
+	input := []byte("abcd")
+	put(t, s, key(1), input, "image/png")
+	input[0] = 'x'
+	put(t, s, key(1), []byte("large"), "image/png")
+	for i := 0; i < 2; i++ {
+		obj, err := s.Get(t.Context(), key(1))
+		if err != nil || obj == nil || string(obj.Body) != "abcd" {
+			t.Fatalf("read %d: got %+v, err=%v", i, obj, err)
+		}
+		obj.Body[0] = 'y'
 	}
 }
 
@@ -49,9 +63,8 @@ func TestFSPutGet(t *testing.T) {
 	if err != nil || obj == nil {
 		t.Fatalf("get: %v %v", obj, err)
 	}
-	body, _ := io.ReadAll(obj.Body)
-	if string(body) != "RIFF....WEBP" || obj.ContentType != "image/webp" || obj.Size != 12 || !obj.StoredAt.Equal(now) {
-		t.Errorf("got %q %q %d %s", body, obj.ContentType, obj.Size, obj.StoredAt)
+	if string(obj.Body) != "RIFF....WEBP" || obj.ContentType != "image/webp" || !obj.StoredAt.Equal(now) {
+		t.Errorf("got %q %q %s", obj.Body, obj.ContentType, obj.StoredAt)
 	}
 	// Spread over two directory levels.
 	k := key(1)
@@ -93,7 +106,7 @@ func TestFSConcurrentWriters(t *testing.T) {
 				s = b
 			}
 			body := bodies[i%2]
-			_ = s.Put(context.Background(), key(7), bytes.NewReader(body), "image/png", int64(len(body)))
+			_ = s.Put(context.Background(), key(7), body, "image/png")
 		}(i)
 	}
 	wg.Wait()
@@ -101,7 +114,7 @@ func TestFSConcurrentWriters(t *testing.T) {
 	if obj == nil {
 		t.Fatal("no entry")
 	}
-	got, _ := io.ReadAll(obj.Body)
+	got := obj.Body
 	if !bytes.Equal(got, bodies[0]) && !bytes.Equal(got, bodies[1]) {
 		t.Errorf("torn file: %d bytes", len(got))
 	}
@@ -227,7 +240,7 @@ func TestFSStuckFilesystem(t *testing.T) {
 			t.Fatalf("read %d took %s", i, d)
 		}
 		start = time.Now()
-		if err := s.Put(context.Background(), key(i), strings.NewReader("x"), "image/png", 1); err != nil {
+		if err := s.Put(context.Background(), key(i), []byte("x"), "image/png"); err != nil {
 			t.Fatalf("stuck write: %v", err)
 		}
 		if d := time.Since(start); d > 500*time.Millisecond {

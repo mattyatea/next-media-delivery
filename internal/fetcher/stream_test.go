@@ -84,15 +84,45 @@ func TestFetchMediaProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := io.ReadAll(res.Body); string(b) != "\x89PNG\r\n\x1a\nimage" {
-		t.Errorf("image body = %q", b)
+	if string(res.Body) != "\x89PNG\r\n\x1a\nimage" {
+		t.Errorf("image body = %q", res.Body)
 	}
 	// Without the probe a video is buffered (and MAX_FILE_SIZE applies) as before.
-	if res, err := f.Fetch(context.Background(), srv.URL+"/v"); err != nil || res.Size != int64(len(mp4Bytes)) {
+	if res, err := f.Fetch(context.Background(), srv.URL+"/v"); err != nil || !bytes.Equal(res.Body, mp4Bytes) {
 		t.Errorf("no probe: res %+v, err %v", res, err)
 	}
 	if _, err := f.Fetch(context.Background(), srv.URL+"/big"); !errors.Is(err, ErrFileTooLarge) {
 		t.Errorf("no probe, big: err = %v, want ErrFileTooLarge", err)
+	}
+}
+
+func TestBufferedFetchBoundaries(t *testing.T) {
+	data := bytes.Repeat([]byte("abcd"), 1<<18)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/short" {
+			w.Header().Set("Content-Length", "20")
+			_, _ = w.Write(data[:10])
+			return
+		}
+		w.(http.Flusher).Flush() // Unknown length, no Content-Length to trust.
+		_, _ = w.Write(data)
+		if r.URL.Path == "/large" {
+			_, _ = w.Write([]byte{1})
+		}
+	}))
+	defer srv.Close()
+	f := newLoopbackFetcher("")
+	for _, ctx := range []context.Context{t.Context(), WithMediaProbe(t.Context())} {
+		res, err := f.Fetch(ctx, srv.URL+"/exact")
+		if err != nil || !bytes.Equal(res.Body, data) {
+			t.Fatalf("exactly 1 MiB: body mismatch or error: %v", err)
+		}
+		for path, want := range map[string]error{"/large": ErrFileTooLarge, "/short": io.ErrUnexpectedEOF} {
+			if res, err := f.Fetch(ctx, srv.URL+path); res != nil || !errors.Is(err, want) {
+				t.Errorf("%s: got body=%t, err=%v, want no body and %v", path, res != nil, err, want)
+			}
+		}
 	}
 }
 

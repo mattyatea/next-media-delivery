@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -26,6 +25,7 @@ import (
 	"github.com/highemerly/media-delivery/internal/fetcher"
 	"github.com/highemerly/media-delivery/internal/format"
 	"github.com/highemerly/media-delivery/internal/imageinfo"
+	"github.com/highemerly/media-delivery/internal/metrics"
 	"github.com/highemerly/media-delivery/internal/ratelimit"
 	"github.com/highemerly/media-delivery/internal/response"
 	"github.com/highemerly/media-delivery/internal/store"
@@ -81,6 +81,8 @@ type ProxyHandler struct {
 	deps    Deps
 	sf      singleflight.Group
 	lookups cacheLookups
+	l2Read  metrics.Duration
+	fetch   metrics.Duration
 }
 
 func NewProxyHandler(deps Deps) *ProxyHandler {
@@ -259,29 +261,28 @@ func (h *ProxyHandler) serve(w http.ResponseWriter, r *http.Request, depth int) 
 			slog.Error("l1 get error", "key", key, "err", err)
 		}
 
-		// 9. L2 cache lookup (S3_ENABLED only; skipped when debug=true).
+		// 9. L2 cache lookup (skipped when debug=true).
 		if h.deps.L2.Enabled() {
-			if obj, err := h.deps.L2.Get(ctx, key); err == nil && obj != nil {
-				body, readErr := io.ReadAll(obj.Body)
-				obj.Body.Close()
-				if readErr == nil {
-					h.lookups.l2.Add(1)
-					h.asyncL1Put(key, body, obj.ContentType)
-					h.asyncTrackerSet(key)
-					response.Write(w, response.Params{
-						StatusCode:   http.StatusOK,
-						CacheControl: h.deps.Cfg.Cache.ControlSuccess,
-						ContentType:  obj.ContentType,
-						Body:         body,
-						XCache:       "L1=MISS, L2=HIT",
-						CacheKey:     key,
-						Cacheable:    true,
-						LastModified: obj.StoredAt,
-						OriginalURL:  rawURL,
-						Variant:      vkey,
-					})
-					return
-				}
+			start := time.Now()
+			obj, err := h.deps.L2.Get(ctx, key)
+			h.l2Read.Observe(time.Since(start))
+			if err == nil && obj != nil {
+				h.lookups.l2.Add(1)
+				h.asyncL1Put(key, obj.Body, obj.ContentType)
+				h.asyncTrackerSet(key)
+				response.Write(w, response.Params{
+					StatusCode:   http.StatusOK,
+					CacheControl: h.deps.Cfg.Cache.ControlSuccess,
+					ContentType:  obj.ContentType,
+					Body:         obj.Body,
+					XCache:       "L1=MISS, L2=HIT",
+					CacheKey:     key,
+					Cacheable:    true,
+					LastModified: obj.StoredAt,
+					OriginalURL:  rawURL,
+					Variant:      vkey,
+				})
+				return
 			}
 			xcachePrefix = "L1=MISS, L2=MISS"
 		}
@@ -448,6 +449,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 	t0 := time.Now()
 	result, err := h.deps.Fetcher.Fetch(ctx, rawURL)
 	fetchDur := time.Since(t0)
+	h.fetch.Observe(fetchDur)
 	if err != nil {
 		var sm *fetcher.StreamMediaError
 		if errors.As(err, &sm) {
@@ -461,12 +463,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 			result.StatusCode, result.RetryAfter, result.HasRetryAfter, result.FinalHost)}, nil
 	}
 
-	body, err := io.ReadAll(result.Body)
-	result.Body.Close()
-	if err != nil {
-		return &sfResult{fetchDur: fetchDur, originErr: fmt.Errorf("read body: %w", err)}, nil
-	}
-
+	body := result.Body
 	h.deps.Circuit.RecordSuccess(ctx, domain) //nolint:errcheck
 
 	// Content-Type check: reject non-image/video/audio responses unless debug.
@@ -511,7 +508,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 					fetchDur:    fetchDur,
 					convertDur:  time.Since(t1),
 					skipCache:   debug,
-					originSize:  result.Size,
+					originSize:  int64(len(body)),
 				}, nil
 			}
 		}
@@ -550,7 +547,7 @@ func (h *ProxyHandler) originFetch(ctx context.Context, key, rawURL string, v va
 		fetchDur:     fetchDur,
 		convertDur:   convertDur,
 		skipCache:    debug,
-		originSize:   result.Size,
+		originSize:   int64(len(body)),
 		originFormat: originFormat,
 	}, nil
 }
@@ -858,7 +855,7 @@ func (h *ProxyHandler) asyncL2Put(key string, data []byte, contentType string) {
 		defer h.deps.WG.Done()
 		ctx, cancel := h.asyncWriteCtx()
 		defer cancel()
-		if err := h.deps.L2.Put(ctx, key, readerFrom(data), contentType, int64(len(data))); err != nil {
+		if err := h.deps.L2.Put(ctx, key, data, contentType); err != nil {
 			slog.Warn("l2 write failed", "key", key, "err", err)
 		}
 	}()
@@ -1031,9 +1028,6 @@ func negativeCacheXCache(status int) string {
 	return "L1=HIT/NEGATIVE4XX"
 }
 
-type bytesReader struct{ data []byte; pos int }
-func readerFrom(data []byte) io.Reader { return &bytesReader{data: data} }
-
 // weakETag generates a weak ETag value (without the W/"..." wrapper) from
 // the file mtime and size. Matches the format used by nginx's FileETag directive.
 func weakETag(t time.Time, size int64) string {
@@ -1092,10 +1086,4 @@ func checkNotModified(r *http.Request, lastModified time.Time) bool {
 		return false
 	}
 	return !lastModified.Truncate(time.Second).After(t)
-}
-func (r *bytesReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.data) { return 0, io.EOF }
-	n := copy(p, r.data[r.pos:])
-	r.pos += n
-	return n, nil
 }

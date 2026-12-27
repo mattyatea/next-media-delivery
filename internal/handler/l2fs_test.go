@@ -51,6 +51,8 @@ func TestFSL2SharedBetweenPods(t *testing.T) {
 	}
 	assertCacheMetrics(t, a.h, "0", "0", "1", "0")
 	assertCacheMetrics(t, b.h, "1", "1", "0", "0")
+	assertStageCounts(t, a.h, map[string]int{"fetch": 1, "l2_read": 1})
+	assertStageCounts(t, b.h, map[string]int{"fetch": 0, "l2_read": 1})
 }
 
 func assertCacheMetrics(t *testing.T, h *ProxyHandler, l1, l2, miss, negative string) {
@@ -64,7 +66,8 @@ nmd_cache_lookups_total{result="miss"} ` + miss + `
 nmd_cache_lookups_total{result="negative"} ` + negative + `
 # TYPE nmd_l2_fs_timeouts_total counter
 nmd_l2_fs_timeouts_total 0`
-	if strings.TrimSpace(rec.Body.String()) != want {
+	counters, _, ok := strings.Cut(rec.Body.String(), "# TYPE nmd_stage_duration_seconds histogram\n")
+	if !ok || strings.TrimSpace(counters) != want {
 		t.Errorf("metrics:\n%s\nwant:\n%s", rec.Body, want)
 	}
 }
@@ -78,6 +81,7 @@ func TestFSL2StoresOnlySuccess(t *testing.T) {
 	fh.get("https://img.remote.example/429", "fallback=1") // dummy image
 	fh.h.deps.WG.Wait()
 	assertCacheMetrics(t, fh.h, "0", "0", "1", "1")
+	assertStageCounts(t, fh.h, map[string]int{"fetch": 1, "l2_read": 1})
 	n := 0
 	filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error { //nolint:errcheck
 		if err == nil && !info.IsDir() {

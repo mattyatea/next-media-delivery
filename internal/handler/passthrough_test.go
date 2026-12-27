@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"io"
 	"net/http"
 	"testing"
 
@@ -47,9 +46,8 @@ type bodyFetcher struct {
 
 func (f *bodyFetcher) Fetch(_ context.Context, _ string) (*fetcher.Result, error) {
 	return &fetcher.Result{
-		Body:        io.NopCloser(bytes.NewReader(f.body)),
+		Body:        f.body,
 		ContentType: f.ct,
-		Size:        int64(len(f.body)),
 		StatusCode:  http.StatusOK,
 	}, nil
 }

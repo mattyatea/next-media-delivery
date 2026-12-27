@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/h2non/bimg"
 	"github.com/highemerly/media-delivery/internal/format"
 	"github.com/highemerly/media-delivery/internal/imageinfo"
+	"github.com/highemerly/media-delivery/internal/metrics"
 	"github.com/highemerly/media-delivery/internal/variant"
 )
 
@@ -88,6 +90,8 @@ var allowedInputTypes = map[bimg.ImageType]bool{
 type BimgConverter struct {
 	sem *semaphore
 	cfg Config
+
+	WaitTime, WorkTime metrics.Duration
 }
 
 // New initialises libvips and returns a BimgConverter.
@@ -114,10 +118,18 @@ func Shutdown() {
 }
 
 func (c *BimgConverter) Convert(ctx context.Context, req Request) (*Result, error) {
-	if err := c.sem.Acquire(ctx); err != nil {
+	start := time.Now()
+	err := c.sem.Acquire(ctx)
+	c.WaitTime.Observe(time.Since(start))
+	if err != nil {
 		return nil, fmt.Errorf("converter: semaphore: %w", err)
 	}
-	defer c.sem.Release()
+	acquired := time.Now()
+	defer func() {
+		elapsed := time.Since(acquired)
+		c.sem.Release()
+		c.WorkTime.Observe(elapsed)
+	}()
 
 	// Variants that serve the original bytes never decode them.
 	switch req.Variant {

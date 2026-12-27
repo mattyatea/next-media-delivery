@@ -210,26 +210,22 @@ func (s *FSStore) Get(ctx context.Context, key string) (*Object, error) {
 		return nil, nil
 	}
 	s.hits.Add(1)
-	return &Object{Body: io.NopCloser(bytes.NewReader(body)), ContentType: ct, Size: int64(len(body)), StoredAt: storedAt}, nil
+	return &Object{Body: body, ContentType: ct, StoredAt: storedAt}, nil
 }
 
 // Put stores the object. It waits at most WriteTimeout; a write that is
 // still running then finishes (or not) in the background. Objects larger
 // than MaxObjectBytes are skipped.
-func (s *FSStore) Put(ctx context.Context, key string, r io.Reader, contentType string, size int64) error {
+func (s *FSStore) Put(ctx context.Context, key string, body []byte, contentType string) error {
 	dir, file := s.path(key)
 	if file == "" {
 		return fmt.Errorf("l2fs: bad key %q", key)
 	}
-	if s.cfg.MaxObjectBytes > 0 && size > s.cfg.MaxObjectBytes {
+	if s.cfg.MaxObjectBytes > 0 && int64(len(body)) > s.cfg.MaxObjectBytes {
 		return nil
 	}
-	body, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
 	data := encode(contentType, s.now(), body)
-	err = s.run(ctx, s.cfg.WriteTimeout, func() error { return s.fsWrite(dir, file, data) })
+	err := s.run(ctx, s.cfg.WriteTimeout, func() error { return s.fsWrite(dir, file, data) })
 	switch {
 	case err == nil:
 		s.writes.Add(1)

@@ -5,9 +5,7 @@ package handler
 // the handler must unwrap instead of returning 403.
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"net/url"
 	"testing"
@@ -35,9 +33,8 @@ func (f *redirectFetcher) Fetch(_ context.Context, rawURL string) (*fetcher.Resu
 	}
 	body := []byte("\x89PNG\r\n\x1a\nfake")
 	return &fetcher.Result{
-		Body:        io.NopCloser(bytes.NewReader(body)),
+		Body:        body,
 		ContentType: "image/png",
-		Size:        int64(len(body)),
 		StatusCode:  http.StatusOK,
 	}, nil
 }

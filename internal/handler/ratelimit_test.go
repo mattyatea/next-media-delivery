@@ -4,9 +4,7 @@ package handler
 // Cache-Control of fallback images and open-circuit responses.
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -312,9 +310,8 @@ func (f *pathFetcher) Fetch(_ context.Context, rawURL string) (*fetcher.Result, 
 	}
 	body := []byte("\x89PNG\r\n\x1a\nfake")
 	return &fetcher.Result{
-		Body:        io.NopCloser(bytes.NewReader(body)),
+		Body:        body,
 		ContentType: "image/png",
-		Size:        int64(len(body)),
 		StatusCode:  http.StatusOK,
 		FinalHost:   u.Hostname(),
 	}, nil
